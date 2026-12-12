@@ -46,7 +46,8 @@ data class DecodedUtterance(
     val durationMs: Long,
     val text: String,
     val spans: List<DecodedSpan>,
-    val overallConfidence: Float,
+    val overallConfidence: Float, // Transcript / word-level confidence (0..1)
+    val conversationConfidence: Float = overallConfidence, // Confidence this is a coherent isolated conversation (0..1)
     val acousticClarity: Float,
     val overlapSeverity: OverlapSeverity,
     val snrDb: Float,
@@ -63,10 +64,11 @@ data class ConversationThread(
     val topicHint: String,
     val colorIndex: Int,
     val meanPitchHz: Float,
-    val proximityLabel: String,
+    val signalLevelLabel: String,
     val voiceprint: FloatArray,
     val utterances: List<DecodedUtterance>,
-    val averageConfidence: Float,
+    val conversationConfidence: Float,
+    val averageConfidence: Float, // Average word/transcript confidence
     val isPinnedToForeground: Boolean,
     val isMuted: Boolean,
     val lastActiveMs: Long
@@ -79,9 +81,10 @@ data class ConversationThread(
             topicHint == other.topicHint &&
             colorIndex == other.colorIndex &&
             meanPitchHz == other.meanPitchHz &&
-            proximityLabel == other.proximityLabel &&
+            signalLevelLabel == other.signalLevelLabel &&
             voiceprint.contentEquals(other.voiceprint) &&
             utterances == other.utterances &&
+            conversationConfidence == other.conversationConfidence &&
             averageConfidence == other.averageConfidence &&
             isPinnedToForeground == other.isPinnedToForeground &&
             isMuted == other.isMuted &&
@@ -94,9 +97,10 @@ data class ConversationThread(
         result = 31 * result + topicHint.hashCode()
         result = 31 * result + colorIndex
         result = 31 * result + meanPitchHz.hashCode()
-        result = 31 * result + proximityLabel.hashCode()
+        result = 31 * result + signalLevelLabel.hashCode()
         result = 31 * result + voiceprint.contentHashCode()
         result = 31 * result + utterances.hashCode()
+        result = 31 * result + conversationConfidence.hashCode()
         result = 31 * result + averageConfidence.hashCode()
         result = 31 * result + isPinnedToForeground.hashCode()
         result = 31 * result + isMuted.hashCode()

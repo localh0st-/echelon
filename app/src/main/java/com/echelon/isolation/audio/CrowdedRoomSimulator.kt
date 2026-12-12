@@ -20,7 +20,8 @@ data class SimulatedBatchUtterance(
     val speakerLabel: String,
     val topicHint: String,
     val pitchHz: Float,
-    val proximityLabel: String,
+    val signalLevelLabel: String,
+    val conversationConfidence: Float,
     val spans: List<DecodedSpan>,
     val overlapSeverity: OverlapSeverity,
     val detectedLanguage: String = "en",
@@ -42,20 +43,21 @@ class CrowdedRoomSimulator(
     }
 
     private val foregroundScript = listOf(
-        "Hey, thanks for meeting up—did you want to grab a quieter table near the window?",
-        "Yeah, the venue music and espresso bar are loud right here, let's take the booth by the patio.",
+        "Hey, thanks for meeting up—did you want to review the project schedule before lunch?",
+        "Yeah, the venue music and crowd are loud right here, let's focus on our timeline.",
         "Also did Maya send over the design slides for Thursday's product review yet?",
-        "Perfect, let's walk through the launch timeline once we sit down over there."
+        "Perfect, let's walk through the launch milestones together."
     )
 
     private val backgroundBatches = listOf(
         listOf(
             SimulatedBatchUtterance(
                 speakerId = "SIM_BG_A",
-                speakerLabel = "Booth Left (Spanish • Alto)",
+                speakerLabel = "Voice Group A • Alto (Spanish)",
                 topicHint = "Flight & gate change",
                 pitchHz = 218f,
-                proximityLabel = "Mid-field • ~1.8 m",
+                signalLevelLabel = "Mid-level • +7 dB",
+                conversationConfidence = 0.89f,
                 overlapSeverity = OverlapSeverity.MODERATE,
                 detectedLanguage = "es",
                 translatedTextEn = "Our flight from Denver moved to gate B14 so we should leave before four.",
@@ -67,10 +69,11 @@ class CrowdedRoomSimulator(
             ),
             SimulatedBatchUtterance(
                 speakerId = "SIM_BG_B",
-                speakerLabel = "Counter Table (Tenor)",
+                speakerLabel = "Voice Group B • Tenor",
                 topicHint = "Coffee order & receipt",
                 pitchHz = 166f,
-                proximityLabel = "Far-field • ~2.7 m",
+                signalLevelLabel = "Faint • +2 dB",
+                conversationConfidence = 0.74f,
                 overlapSeverity = OverlapSeverity.SEVERE,
                 detectedLanguage = "en",
                 spans = listOf(
@@ -84,10 +87,11 @@ class CrowdedRoomSimulator(
         listOf(
             SimulatedBatchUtterance(
                 speakerId = "SIM_BG_A",
-                speakerLabel = "Booth Left (Spanish • Alto)",
+                speakerLabel = "Voice Group A • Alto (Spanish)",
                 topicHint = "Flight & gate change",
                 pitchHz = 221f,
-                proximityLabel = "Mid-field • ~1.8 m",
+                signalLevelLabel = "Mid-level • +8 dB",
+                conversationConfidence = 0.92f,
                 overlapSeverity = OverlapSeverity.LOW,
                 detectedLanguage = "es",
                 translatedTextEn = "Did you already download the boarding pass in the airline app?",
@@ -99,10 +103,11 @@ class CrowdedRoomSimulator(
             ),
             SimulatedBatchUtterance(
                 speakerId = "SIM_BG_C",
-                speakerLabel = "Patio Door (French • Baritone)",
+                speakerLabel = "Voice Group C • Baritone (French)",
                 topicHint = "Weekend hike meetup",
                 pitchHz = 124f,
-                proximityLabel = "Far-field • ~3.1 m",
+                signalLevelLabel = "Faint • +3 dB",
+                conversationConfidence = 0.68f,
                 overlapSeverity = OverlapSeverity.SEVERE,
                 detectedLanguage = "fr",
                 translatedTextEn = "Parking fills up around seven thirty so let's carpool early tomorrow.",
@@ -116,10 +121,11 @@ class CrowdedRoomSimulator(
         listOf(
             SimulatedBatchUtterance(
                 speakerId = "SIM_BG_B",
-                speakerLabel = "Counter Table (Tenor)",
+                speakerLabel = "Voice Group B • Tenor",
                 topicHint = "Coffee order & receipt",
                 pitchHz = 169f,
-                proximityLabel = "Mid-field • ~2.4 m",
+                signalLevelLabel = "Mid-level • +5 dB",
+                conversationConfidence = 0.81f,
                 overlapSeverity = OverlapSeverity.MODERATE,
                 detectedLanguage = "en",
                 spans = listOf(
@@ -130,10 +136,11 @@ class CrowdedRoomSimulator(
             ),
             SimulatedBatchUtterance(
                 speakerId = "SIM_BG_A",
-                speakerLabel = "Booth Left (Spanish • Alto)",
+                speakerLabel = "Voice Group A • Alto (Spanish)",
                 topicHint = "Flight & gate change",
                 pitchHz = 216f,
-                proximityLabel = "Mid-field • ~1.8 m",
+                signalLevelLabel = "Mid-level • +7 dB",
+                conversationConfidence = 0.91f,
                 overlapSeverity = OverlapSeverity.MODERATE,
                 detectedLanguage = "es",
                 translatedTextEn = "Perfect, my suitcase is under the weight limit this time.",

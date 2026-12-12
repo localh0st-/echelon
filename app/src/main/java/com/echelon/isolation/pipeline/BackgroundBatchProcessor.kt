@@ -581,6 +581,7 @@ class BackgroundBatchProcessor(
                 text = dedupText,
                 spans = finalSpans,
                 overallConfidence = item.overallConfidence,
+                conversationConfidence = item.conversationConfidence,
                 acousticClarity = item.acousticClarity,
                 overlapSeverity = item.overlapSeverity,
                 snrDb = item.snrDb,
@@ -595,7 +596,7 @@ class BackgroundBatchProcessor(
                 speakerId = matchedSpeakerId,
                 displayLabel = item.displayLabel,
                 topicHint = item.topicHint,
-                proximityLabel = item.proximityLabel,
+                signalLevelLabel = item.signalLevelLabel,
                 pitchHz = item.meanPitchHz,
                 voiceprint = item.voiceprint,
                 utterance = utterance
@@ -654,7 +655,12 @@ class BackgroundBatchProcessor(
 
             val matchedCluster = findClosestClusterForUtterance(dto, clusters)
             val clarity = matchedCluster?.acousticClarity ?: dto.acousticClarity.coerceIn(0.1f, 0.99f)
-            val calibratedConf = GeminiOverlapDecoder.calibrateConfidence(dto.overallConfidence, clarity)
+            val calibratedWordConf = GeminiOverlapDecoder.calibrateConfidence(dto.overallConfidence, clarity)
+            val clusterIsoConf = matchedCluster?.conversationIsolationConfidence ?: clarity
+            val calibratedConvConf = GeminiOverlapDecoder.calibrateConfidence(
+                dto.conversationConfidence.coerceIn(0.1f, 0.99f),
+                clusterIsoConf
+            )
             val severity = GeminiOverlapDecoder.parseOverlapSeverity(
                 dto.overlapSeverity,
                 matchedCluster?.overlapSeverity ?: OverlapSeverity.LOW
@@ -677,7 +683,7 @@ class BackgroundBatchProcessor(
                 val fgSpans = if (dto.spans.isNotEmpty()) {
                     dto.spans.map { it.copy(confidence = it.confidence.coerceIn(0.05f, 0.99f)) }
                 } else {
-                    listOf(DecodedSpan(cleanTranscript, calibratedConf, isAiDecoded = false))
+                    listOf(DecodedSpan(cleanTranscript, calibratedWordConf, isAiDecoded = false))
                 }
                 val fgUtterance = DecodedUtterance(
                     id = UUID.randomUUID().toString(),
@@ -687,7 +693,8 @@ class BackgroundBatchProcessor(
                     durationMs = (dto.endOffsetMs - dto.startOffsetMs).coerceAtLeast(600L),
                     text = cleanTranscript,
                     spans = fgSpans,
-                    overallConfidence = calibratedConf,
+                    overallConfidence = calibratedWordConf,
+                    conversationConfidence = calibratedConvConf,
                     acousticClarity = clarity,
                     overlapSeverity = severity,
                     snrDb = snrDb,
@@ -719,7 +726,7 @@ class BackgroundBatchProcessor(
                 listOf(
                     DecodedSpan(
                         text = dedupText,
-                        confidence = calibratedConf,
+                        confidence = calibratedWordConf,
                         isAiDecoded = dto.spans.any { it.isAiDecoded }
                     )
                 )
@@ -733,7 +740,8 @@ class BackgroundBatchProcessor(
                 durationMs = (dto.endOffsetMs - dto.startOffsetMs).coerceAtLeast(500L),
                 text = dedupText,
                 spans = spans,
-                overallConfidence = calibratedConf,
+                overallConfidence = calibratedWordConf,
+                conversationConfidence = calibratedConvConf,
                 acousticClarity = clarity,
                 overlapSeverity = severity,
                 snrDb = snrDb,
@@ -744,11 +752,17 @@ class BackgroundBatchProcessor(
                 inverseWaveCleanedDb = cleanedDb
             )
 
+            val signalLevel = when {
+                snrDb >= 9f -> "Dominant (+${snrDb.toInt()} dB)"
+                snrDb >= 3f -> "Mid-level (+${snrDb.toInt()} dB)"
+                else -> "Faint (${snrDb.toInt()} dB)"
+            }
+
             speakerRegistry.recordUtterance(
                 speakerId = speakerId,
                 displayLabel = dto.speakerDescriptor.takeIf { it.isNotBlank() },
                 topicHint = dto.speakerDescriptor.takeIf { it.isNotBlank() },
-                proximityLabel = if (snrDb >= 9f) "Near-field" else if (snrDb >= 3f) "Mid-field" else "Far-field",
+                signalLevelLabel = signalLevel,
                 pitchHz = matchedCluster?.meanPitchHz ?: 0f,
                 voiceprint = matchedCluster?.voiceprint,
                 utterance = utterance

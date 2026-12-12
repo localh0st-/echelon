@@ -21,7 +21,7 @@ class SpeakerRegistry {
         var topicHint: String,
         val colorIndex: Int,
         var meanPitchHz: Float,
-        var proximityLabel: String,
+        var signalLevelLabel: String,
         val voiceprint: FloatArray,
         val utterances: MutableList<DecodedUtterance> = mutableListOf(),
         var isPinnedToForeground: Boolean = false,
@@ -94,10 +94,10 @@ class SpeakerRegistry {
         entries[assignedId] = MutableSpeakerEntry(
             speakerId = assignedId,
             displayLabel = defaultLabel,
-            topicHint = "Isolated background lane",
+            topicHint = "Isolated voice cluster",
             colorIndex = colorIdx,
             meanPitchHz = pitchHz,
-            proximityLabel = "Mid-field",
+            signalLevelLabel = "Mid-level",
             voiceprint = PitchAndVoiceprintExtractor.l2Normalize(voiceprint)
         )
         return assignedId
@@ -108,7 +108,7 @@ class SpeakerRegistry {
         speakerId: String,
         displayLabel: String?,
         topicHint: String?,
-        proximityLabel: String?,
+        signalLevelLabel: String?,
         pitchHz: Float,
         voiceprint: FloatArray?,
         utterance: DecodedUtterance
@@ -116,7 +116,7 @@ class SpeakerRegistry {
         val existing = entries[speakerId]
         val entry = if (existing != null) {
             if (!displayLabel.isNullOrBlank() &&
-                (existing.displayLabel.startsWith("Conversation ") || existing.displayLabel.startsWith("Speaker "))
+                (existing.displayLabel.startsWith("Conversation ") || existing.displayLabel.startsWith("Voice Group ") || existing.displayLabel.startsWith("Speaker "))
             ) {
                 existing.displayLabel = displayLabel
             } else if (!displayLabel.isNullOrBlank() && speakerId.startsWith("SIM_")) {
@@ -125,8 +125,8 @@ class SpeakerRegistry {
             if (!topicHint.isNullOrBlank()) {
                 existing.topicHint = topicHint
             }
-            if (!proximityLabel.isNullOrBlank()) {
-                existing.proximityLabel = proximityLabel
+            if (!signalLevelLabel.isNullOrBlank()) {
+                existing.signalLevelLabel = signalLevelLabel
             }
             if (pitchHz > 0f) {
                 existing.meanPitchHz = if (existing.meanPitchHz <= 0f) pitchHz
@@ -141,10 +141,10 @@ class SpeakerRegistry {
             val created = MutableSpeakerEntry(
                 speakerId = speakerId,
                 displayLabel = displayLabel?.takeIf { it.isNotBlank() } ?: "Conversation ${entries.size + 1}",
-                topicHint = topicHint?.takeIf { it.isNotBlank() } ?: "Isolated background lane",
+                topicHint = topicHint?.takeIf { it.isNotBlank() } ?: "Isolated voice cluster",
                 colorIndex = colorIdx,
                 meanPitchHz = pitchHz,
-                proximityLabel = proximityLabel?.takeIf { it.isNotBlank() } ?: "Mid-field",
+                signalLevelLabel = signalLevelLabel?.takeIf { it.isNotBlank() } ?: "Mid-level",
                 voiceprint = voiceprint?.let { PitchAndVoiceprintExtractor.l2Normalize(it) } ?: FloatArray(16)
             )
             entries[speakerId] = created
@@ -187,6 +187,7 @@ class SpeakerRegistry {
             .sortedWith(
                 compareByDescending<ConversationThread> { it.isPinnedToForeground }
                     .thenBy { it.isMuted }
+                    .thenByDescending { it.conversationConfidence }
                     .thenByDescending { it.lastActiveMs }
             )
     }
@@ -199,21 +200,31 @@ class SpeakerRegistry {
     }
 
     private fun toImmutable(entry: MutableSpeakerEntry): ConversationThread {
-        val avgConf = if (entry.utterances.isEmpty()) {
+        val avgWordConf = if (entry.utterances.isEmpty()) {
             0f
         } else {
             entry.utterances.map { it.overallConfidence }.average().toFloat()
         }
+        val baseConvConf = if (entry.utterances.isEmpty()) {
+            0f
+        } else {
+            entry.utterances.map { it.conversationConfidence }.average().toFloat()
+        }
+        // Multi-turn tracking continuity increases confidence that this is a real sustained conversation
+        val continuityBoost = ((entry.utterances.size - 1) * 0.03f).coerceIn(0f, 0.09f)
+        val finalConvConf = if (entry.utterances.isEmpty()) 0f else (baseConvConf + continuityBoost).coerceIn(0.10f, 0.99f)
+
         return ConversationThread(
             speakerId = entry.speakerId,
             displayLabel = entry.displayLabel,
             topicHint = entry.topicHint,
             colorIndex = entry.colorIndex,
             meanPitchHz = entry.meanPitchHz,
-            proximityLabel = entry.proximityLabel,
+            signalLevelLabel = entry.signalLevelLabel,
             voiceprint = entry.voiceprint.copyOf(),
             utterances = entry.utterances.toList(),
-            averageConfidence = avgConf,
+            conversationConfidence = finalConvConf,
+            averageConfidence = avgWordConf,
             isPinnedToForeground = entry.isPinnedToForeground,
             isMuted = entry.isMuted,
             lastActiveMs = entry.lastActiveMs

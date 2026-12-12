@@ -2,7 +2,7 @@
 
 **Single-Microphone Overlapping Conversation Isolator, Post-Hoc Song Inverse-Wave Canceller & Hybrid AI Decoder/Translator for Android — Optimized for Google Pixel 11 Pro**
 
-> **Release Track**: Pre-release builds follow `0.x.x` (`v0.1.0` -> `v0.2.0` -> **`v0.3.0`**); `1.x.x` is reserved for the final production release.
+> **Release Track**: Pre-release builds follow `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> **`v0.4.0`**); `1.x.x` is reserved for the final production release.
 
 Echelon reduces sensory overload in crowded venues (cafés, bars, restaurants, conferences, transit) by splitting a **single microphone stream** into real-time foreground and interval-batched background pipelines:
 
@@ -16,9 +16,15 @@ Echelon reduces sensory overload in crowded venues (cafés, bars, restaurants, c
    - Retains a 24-second raw PCM buffer so background venue music can be identified via **Gemini Audio ID** + free **Apple iTunes Search catalog previews** (`AudioPreviewDecoder`), phase-aligned after the fact (`InverseWaveCanceller`), and cancelled via **two-pass NLMS room-impulse anti-phase subtraction** prior to speaker separation.
    - Automatically engages **ANC-Style Blind Anti-Phase Cancellation** (`AncFallbackCanceller`, delayed-reference NLMS Adaptive Line Enhancer) whenever song lookup fails or alignment does not lock.
 
-3. **Interval-Batched Background Conversations, Confidence Ratings & Live Translation**
+3. **Interval-Batched Background Conversations, Dual Confidence Ratings & Live Translation**
    - Separates overlapping speakers (`MonoMultiSpeakerSeparator`) with cross-batch `SpeakerRegistry` tracking and playable isolated WAV stems.
-   - Decodes and translates non-target languages automatically via **Gemini Multimodal AI** + **Pixel Native `TranslationManager`** (zero native `.so` bloat), displaying overall confidence (`0%–100%`), word-level `✦AI` contextual reconstruction markers, and `LANG → TARGET` translations.
+   - Uses **honest single-mic acoustic labels** (vocal register, topic, and relative signal level such as `Dominant` / `Mid-level` / `Faint`) instead of speculative physical room coordinates.
+   - Tracks **Conversation Confidence** (primary metric: likelihood that a lane is a genuine, coherent, isolated conversation thread) alongside **Word / Transcript Confidence** (`0%–100%` + `✦AI` contextual reconstruction markers) and `LANG → TARGET` translations.
+   - Supports **Gemini 4 (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`)**, Flash models, custom model IDs, and automatic `429`/tier fallback to lighter models and on-device Gemini Nano.
+
+4. **External Speaker Real-World Testing**
+   - Built-in **External Speaker Test** (`ExternalSpeakerTestPlayer`) streams a bundled spoken multi-conversation + café music test WAV to a connected Bluetooth/USB speaker so you can test the live microphone acoustically in a real room.
+   - Standalone 16 kHz WAV test tracks (crowded café mix, clean overlapping speech without music, and venue music reference) are provided separately in the project's Google Drive `Test Audio Samples/` folder.
 
 ## Pixel 11 Pro Optimizations
 - **UNPROCESSED Audio HAL & Dynamic `MicrophoneDirection` Beamforming** (`Pixel11ProOptimizer`)

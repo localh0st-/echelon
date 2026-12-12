@@ -120,17 +120,19 @@ fun TranscriptFeedCard(
                         )
                     }
 
-                    val pct = (utterance.overallConfidence * 100).toInt().coerceIn(5, 99)
+                    val convPct = (utterance.conversationConfidence * 100).toInt().coerceIn(5, 99)
+                    val wordPct = (utterance.overallConfidence * 100).toInt().coerceIn(5, 99)
+                    val convColor = confidenceColor(utterance.conversationConfidence)
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(999.dp))
-                            .background(confColor.copy(alpha = 0.16f))
+                            .background(convColor.copy(alpha = 0.16f))
                             .padding(horizontal = 8.dp, vertical = 3.dp)
                     ) {
                         Text(
-                            text = "$pct% conf",
+                            text = "$convPct% conv • $wordPct% words",
                             style = MaterialTheme.typography.labelSmall,
-                            color = confColor,
+                            color = convColor,
                             fontWeight = FontWeight.SemiBold
                         )
                     }

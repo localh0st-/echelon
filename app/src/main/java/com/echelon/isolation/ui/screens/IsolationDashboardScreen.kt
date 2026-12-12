@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Speaker
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -104,6 +105,7 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
     val activeBatchEngineLabel by viewModel.activeBatchEngineLabel.collectAsStateWithLifecycle()
     val inverseState by viewModel.inverseCancellationState.collectAsStateWithLifecycle()
     val playingUtteranceId by viewModel.playingUtteranceId.collectAsStateWithLifecycle()
+    val externalSpeakerState by viewModel.externalSpeakerState.collectAsStateWithLifecycle()
     val selectedBreakdown by viewModel.selectedUtteranceForSheet.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettingsSheet.collectAsStateWithLifecycle()
     val keyVerification by viewModel.keyVerificationState.collectAsStateWithLifecycle()
@@ -291,6 +293,16 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                                 contentDescription = "Copy all transcriptions"
                             )
                         }
+                    }
+
+                    IconButton(
+                        onClick = { viewModel.toggleExternalSpeakerTest() }
+                    ) {
+                        Icon(
+                            imageVector = if (externalSpeakerState.isPlaying) Icons.Rounded.Stop else Icons.Rounded.Speaker,
+                            contentDescription = "Stream spoken crowd test WAV to external speaker",
+                            tint = if (externalSpeakerState.isPlaying) ConfHighEmerald else AccentTeal
+                        )
                     }
 
                     IconButton(onClick = { viewModel.openSettings() }) {

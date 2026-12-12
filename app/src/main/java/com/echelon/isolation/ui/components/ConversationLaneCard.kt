@@ -111,7 +111,7 @@ fun ConversationLaneCard(
                             if (thread.meanPitchHz > 0f) {
                                 append(" • ~${thread.meanPitchHz.toInt()} Hz")
                             }
-                            append(" • ${thread.proximityLabel}")
+                            append(" • ${thread.signalLevelLabel}")
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary,
@@ -119,18 +119,18 @@ fun ConversationLaneCard(
                     )
                 }
 
-                val avgPct = (thread.averageConfidence * 100).toInt().coerceIn(5, 99)
-                val avgColor = confidenceColor(thread.averageConfidence)
+                val convPct = (thread.conversationConfidence * 100).toInt().coerceIn(5, 99)
+                val convColor = confidenceColor(thread.conversationConfidence)
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(999.dp))
-                        .background(avgColor.copy(alpha = 0.16f))
+                        .background(convColor.copy(alpha = 0.16f))
                         .padding(horizontal = 9.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        text = "$avgPct%",
+                        text = "$convPct% conv",
                         style = MaterialTheme.typography.labelMedium,
-                        color = avgColor,
+                        color = convColor,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
@@ -228,7 +228,7 @@ fun ConversationLaneCard(
                                 ) {
                                     val pct = (utterance.overallConfidence * 100).toInt().coerceIn(5, 99)
                                     Text(
-                                        text = "$pct% conf",
+                                        text = "$pct% words",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = uttColor
                                     )

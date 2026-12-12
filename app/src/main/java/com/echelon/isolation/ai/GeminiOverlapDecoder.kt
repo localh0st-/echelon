@@ -42,6 +42,7 @@ data class GeminiUtteranceDto(
     val transcript: String = "",
     val detectedLanguage: String = "",
     val translatedText: String = "",
+    val conversationConfidence: Float = 0.72f,
     val overallConfidence: Float = 0.5f,
     val acousticClarity: Float = 0.6f,
     val overlapSeverity: String = "MODERATE",
@@ -203,11 +204,12 @@ class GeminiOverlapDecoder(
                         resp.code == 404 -> {
                             lastError = "Model $modelId unavailable (HTTP 404)"
                         }
+                        resp.code == 429 -> {
+                            lastError = "Rate limit reached on $modelId (HTTP 429) — falling back"
+                        }
                         resp.code == 401 || resp.code == 403 -> {
-                            return GeminiDecodeResult.Failure(
-                                reason = "Gemini API auth rejected (HTTP ${resp.code})",
-                                isAuthError = true
-                            )
+                            // Paid-only models (e.g. Neon/Carbon on a Free-tier key) may return 403; try lighter models before failing
+                            lastError = "Access denied on $modelId (HTTP ${resp.code})"
                         }
                         else -> {
                             lastError = "Gemini HTTP ${resp.code}"
@@ -317,11 +319,14 @@ class GeminiOverlapDecoder(
                             You are an expert computational auditory scene analyzer, multi-speaker overlap decoder, multilingual translator, and venue music recognizer.
                             The input is a single-microphone audio clip recorded in a crowded environment with simultaneous conversations.
                             Tasks:
-                            1. Separate all audible simultaneous speakers and group them by conversation thread (`FOREGROUND` for the closest/primary speaker, `BACKGROUND` for every distinct surrounding conversation).
+                            1. Separate all audible simultaneous speakers and group them by conversation thread (`FOREGROUND` for the most dominant/prominent speaker, `BACKGROUND` for every distinct surrounding conversation).
                             2. Reuse existing `speakerId` values from `trackedSpeakers` whenever pitch, timbre, and topic match; otherwise create `SPK_1`, `SPK_2`, etc.
-                            3. Provide a concise `speakerDescriptor` (2-4 words, e.g., "Booth Left • Travel" or "Counter • Coffee Order").
+                            3. Provide a concise, non-spatial `speakerDescriptor` based ONLY on vocal register and topic (e.g., "Alto Voice • Travel Plans" or "Tenor Voice • Coffee Order"). NEVER guess physical locations or directions like "Booth Left", "By the Door", or distances in meters because this is a single-microphone mono recording.
                             4. Transcribe each speaker's utterances in their spoken language. Do NOT repeat words already present at the end of `previousTailTranscript` across the overlap boundary.
-                            5. Honestly calibrate `overallConfidence` (0.0-1.0) and `acousticClarity` (0.0-1.0). Break each utterance into word/phrase `spans` where `isAiDecoded = true` marks words you contextually inferred or reconstructed through heavy overlap rather than heard cleanly.
+                            5. Score TWO distinct confidences honestly (0.0-1.0):
+                               - `conversationConfidence`: How confident you are that this is a real, coherent, properly isolated conversation thread (not merged speakers or random crowd babble).
+                               - `overallConfidence`: Word-level transcription accuracy for what was said.
+                               Break each utterance into word/phrase `spans` where `isAiDecoded = true` marks words you contextually inferred or reconstructed through heavy overlap rather than heard cleanly.
                             $translationRule
                             7. If a recognizable background song/music track is audible, populate `backgroundSong` (`songDetected=true`, `title`, `artist`, `confidence`, `estimatedPositionSec`); otherwise set `songDetected=false`.
                             """.trimIndent()
@@ -384,6 +389,7 @@ class GeminiOverlapDecoder(
                         put("transcript", buildJsonObject { put("type", "STRING") })
                         put("detectedLanguage", buildJsonObject { put("type", "STRING") })
                         put("translatedText", buildJsonObject { put("type", "STRING") })
+                        put("conversationConfidence", buildJsonObject { put("type", "NUMBER") })
                         put("overallConfidence", buildJsonObject { put("type", "NUMBER") })
                         put("acousticClarity", buildJsonObject { put("type", "NUMBER") })
                         put("overlapSeverity", buildJsonObject {
@@ -406,7 +412,7 @@ class GeminiOverlapDecoder(
                     put(
                         "required",
                         JsonArray(
-                            listOf("speakerId", "role", "transcript", "overallConfidence", "overlapSeverity")
+                            listOf("speakerId", "role", "transcript", "conversationConfidence", "overallConfidence", "overlapSeverity")
                                 .map { JsonPrimitive(it) }
                         )
                     )
@@ -419,11 +425,13 @@ class GeminiOverlapDecoder(
     companion object {
         private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
         val DEFAULT_CANDIDATE_MODELS = listOf(
+            "gemini-4-hydrogen",
             "gemini-3.8-flash",
+            "gemini-4-neon",
+            "gemini-4-carbon",
             "gemini-3.6-flash",
             "gemini-3.5-flash-lite",
-            "gemini-2.5-flash",
-            "gemini-2.0-flash"
+            "gemini-2.5-flash"
         )
 
         private val json = Json {

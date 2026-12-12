@@ -15,6 +15,7 @@ data class SeparatedSpeakerCluster(
     val overlapRatio: Float,
     val overlapSeverity: OverlapSeverity,
     val acousticClarity: Float,
+    val conversationIsolationConfidence: Float,
     val activeFrameCount: Int,
     val startOffsetMs: Long,
     val endOffsetMs: Long
@@ -321,6 +322,23 @@ class MonoMultiSpeakerSeparator(
             val firstFrame = cluster.frameIndices.minOrNull() ?: 0
             val lastFrame = cluster.frameIndices.maxOrNull() ?: 0
 
+            var simSum = 0f
+            for (fIdx in cluster.frameIndices) {
+                simSum += PitchAndVoiceprintExtractor.cosineSimilarity(
+                    frames[fIdx].features.voiceprint,
+                    cluster.centroid
+                )
+            }
+            val cohesion = (simSum / cluster.frameIndices.size.coerceAtLeast(1)).coerceIn(0f, 1f)
+            val durationStability = (cluster.count / 30f).coerceIn(0.25f, 1.0f)
+            val snrFactor = ((snrDb + 3f) / 18f).coerceIn(0f, 1f)
+            val convIsolationConf = (
+                0.42f * cohesion +
+                    0.26f * snrFactor +
+                    0.18f * (1f - clusterOverlapRatio) +
+                    0.14f * durationStability
+                ).coerceIn(0.18f, 0.98f)
+
             resultClusters.add(
                 SeparatedSpeakerCluster(
                     localClusterId = "CLU_${cIdx + 1}",
@@ -331,6 +349,7 @@ class MonoMultiSpeakerSeparator(
                     overlapRatio = clusterOverlapRatio,
                     overlapSeverity = severity,
                     acousticClarity = clarity,
+                    conversationIsolationConfidence = convIsolationConf,
                     activeFrameCount = cluster.count,
                     startOffsetMs = firstFrame * hopDurationMs,
                     endOffsetMs = (lastFrame + 1) * hopDurationMs

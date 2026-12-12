@@ -15,10 +15,11 @@ data class OfflineDecodedCluster(
     val speakerKey: String,
     val displayLabel: String,
     val topicHint: String,
-    val proximityLabel: String,
+    val signalLevelLabel: String,
     val role: StreamRole,
     val transcript: String,
     val spans: List<DecodedSpan>,
+    val conversationConfidence: Float,
     val overallConfidence: Float,
     val acousticClarity: Float,
     val overlapSeverity: OverlapSeverity,
@@ -75,7 +76,8 @@ class OfflineBatchDecoder(
             if (!nanoText.isNullOrBlank()) {
                 val words = nanoText.split(Regex("\\s+")).filter { it.isNotBlank() }
                 val spanList = buildHeuristicConfidenceSpans(words, cluster)
-                val blendedConf = (cluster.acousticClarity * 0.45f + 0.45f).coerceIn(0.30f, 0.95f)
+                val wordConf = (cluster.acousticClarity * 0.45f + 0.45f).coerceIn(0.30f, 0.95f)
+                val convConf = (cluster.conversationIsolationConfidence * 0.75f + 0.20f).coerceIn(0.25f, 0.97f)
                 val tr = if (enableTranslation) {
                     translationEngine.translateIfNeeded(
                         text = nanoText,
@@ -91,13 +93,14 @@ class OfflineBatchDecoder(
                 results.add(
                     OfflineDecodedCluster(
                         speakerKey = cluster.localClusterId,
-                        displayLabel = "Speaker (~${cluster.meanPitchHz.toInt()} Hz)",
+                        displayLabel = vocalRegisterLabel(cluster.meanPitchHz),
                         topicHint = "Gemini Nano v4 Stem",
-                        proximityLabel = estimateProximityLabel(cluster.snrDb),
+                        signalLevelLabel = estimateSignalLevelLabel(cluster.snrDb),
                         role = StreamRole.BACKGROUND,
                         transcript = nanoText,
                         spans = spanList,
-                        overallConfidence = blendedConf,
+                        conversationConfidence = convConf,
+                        overallConfidence = wordConf,
                         acousticClarity = cluster.acousticClarity,
                         overlapSeverity = cluster.overlapSeverity,
                         snrDb = cluster.snrDb,
@@ -117,10 +120,12 @@ class OfflineBatchDecoder(
             // Tier 2: Android SpeechRecognizer EXTRA_AUDIO_SOURCE PCM pipe
             val platformResult = platformPcmTranscriber.transcribeStemPcm(normalizedPcm)
             if (platformResult != null && platformResult.text.isNotBlank()) {
-                val blendedConf = GeminiOverlapDecoder.calibrateConfidence(
+                val wordConf = GeminiOverlapDecoder.calibrateConfidence(
                     geminiConfidence = platformResult.confidence,
                     clusterAcousticClarity = cluster.acousticClarity
                 )
+                val convConf = (cluster.conversationIsolationConfidence * 0.72f + platformResult.confidence * 0.25f)
+                    .coerceIn(0.22f, 0.96f)
                 val tr = if (enableTranslation) {
                     translationEngine.translateIfNeeded(
                         text = platformResult.text,
@@ -136,17 +141,18 @@ class OfflineBatchDecoder(
                 results.add(
                     OfflineDecodedCluster(
                         speakerKey = cluster.localClusterId,
-                        displayLabel = "Speaker (~${cluster.meanPitchHz.toInt()} Hz)",
+                        displayLabel = vocalRegisterLabel(cluster.meanPitchHz),
                         topicHint = if (platformResult.usedOfflineEngine) {
                             "On-Device ASR Stem"
                         } else {
                             "Speech Services Stem"
                         },
-                        proximityLabel = estimateProximityLabel(cluster.snrDb),
+                        signalLevelLabel = estimateSignalLevelLabel(cluster.snrDb),
                         role = StreamRole.BACKGROUND,
                         transcript = platformResult.text,
                         spans = platformResult.spans,
-                        overallConfidence = blendedConf,
+                        conversationConfidence = convConf,
+                        overallConfidence = wordConf,
                         acousticClarity = cluster.acousticClarity,
                         overlapSeverity = cluster.overlapSeverity,
                         snrDb = cluster.snrDb,
@@ -192,7 +198,11 @@ class OfflineBatchDecoder(
                 OverlapSeverity.SEVERE -> 1.9f
             }
             val avgSpanConf = sim.spans.map { it.confidence }.average().toFloat()
-            val overallConf = GeminiOverlapDecoder.calibrateConfidence(avgSpanConf, clarity)
+            val wordConf = GeminiOverlapDecoder.calibrateConfidence(avgSpanConf, clarity)
+            val convConf = matchedCluster?.let {
+                (0.65f * sim.conversationConfidence + 0.35f * it.conversationIsolationConfidence).coerceIn(0.20f, 0.98f)
+            } ?: sim.conversationConfidence
+
             val transcript = sim.spans.joinToString(" ") { it.text }
             val translated = if (enableTranslation &&
                 !sim.detectedLanguage.equals(targetLanguageCode, ignoreCase = true)
@@ -206,11 +216,12 @@ class OfflineBatchDecoder(
                 speakerKey = sim.speakerId,
                 displayLabel = sim.speakerLabel,
                 topicHint = sim.topicHint,
-                proximityLabel = sim.proximityLabel,
+                signalLevelLabel = sim.signalLevelLabel,
                 role = StreamRole.BACKGROUND,
                 transcript = transcript,
                 spans = sim.spans,
-                overallConfidence = overallConf,
+                conversationConfidence = convConf,
+                overallConfidence = wordConf,
                 acousticClarity = clarity,
                 overlapSeverity = sim.overlapSeverity,
                 snrDb = snr,
@@ -241,9 +252,16 @@ class OfflineBatchDecoder(
         )
     }
 
-    private fun estimateProximityLabel(snrDb: Float): String = when {
-        snrDb >= 10f -> "Near-field"
-        snrDb >= 3f -> "Mid-field"
-        else -> "Far-field"
+    private fun vocalRegisterLabel(pitchHz: Float): String = when {
+        pitchHz >= 210f -> "Alto Voice (~${pitchHz.toInt()} Hz)"
+        pitchHz >= 155f -> "Tenor Voice (~${pitchHz.toInt()} Hz)"
+        pitchHz >= 80f -> "Baritone Voice (~${pitchHz.toInt()} Hz)"
+        else -> "Voice Group"
+    }
+
+    private fun estimateSignalLevelLabel(snrDb: Float): String = when {
+        snrDb >= 10f -> "Dominant (+${snrDb.toInt()} dB)"
+        snrDb >= 3f -> "Mid-level (+${snrDb.toInt()} dB)"
+        else -> "Faint (${snrDb.toInt()} dB)"
     }
 }

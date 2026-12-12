@@ -147,15 +147,27 @@ fun SettingsBottomSheet(
                 }
             }
 
-            val baseModels = listOf("auto", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite")
+            val baseModels = listOf(
+                "auto",
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite"
+            )
             val modelChoices = if (keyVerification?.isValid == true) {
-                (baseModels + keyVerification.availableModels.take(4)).distinct()
+                (baseModels + keyVerification.availableModels.take(6)).distinct()
             } else {
                 baseModels
             }
             Text(
-                text = "Cloud Model",
+                text = "Cloud Model (Gemini 4 Hydrogen, Neon, Carbon & Flash)",
                 style = MaterialTheme.typography.labelMedium,
+                color = TextSecondary
+            )
+            Text(
+                text = "All Gemini 4 models support 1M context & audio. Hydrogen & Flash include a Free rate-limited tier; Neon & Carbon require a paid billing tier (auto-falls back on HTTP 429/403).",
+                style = MaterialTheme.typography.labelSmall,
                 color = TextSecondary
             )
             Row(
@@ -166,10 +178,21 @@ fun SettingsBottomSheet(
                     FilterChip(
                         selected = settings.geminiModel == model,
                         onClick = { onUpdateSettings(settings.copy(geminiModel = model)) },
-                        label = { Text(if (model == "auto") "Auto (Best Flash)" else model) }
+                        label = { Text(if (model == "auto") "Auto (Best Available)" else model) }
                     )
                 }
             }
+
+            OutlinedTextField(
+                value = if (settings.geminiModel == "auto") "" else settings.geminiModel,
+                onValueChange = { typed ->
+                    onUpdateSettings(settings.copy(geminiModel = typed.trim().ifBlank { "auto" }))
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Custom Model ID (optional)") },
+                placeholder = { Text("e.g. gemini-4-hydrogen, gemini-4-neon, gemini-4-carbon") },
+                singleLine = true
+            )
 
             HorizontalDivider(color = HairlineBorder)
 
@@ -191,7 +214,7 @@ fun SettingsBottomSheet(
 
             Column {
                 Text(
-                    text = "Minimum Confidence Filter: ${(settings.minConfidenceFilter * 100).toInt()}%",
+                    text = "Minimum Conversation Confidence: ${(settings.minConfidenceFilter * 100).toInt()}%",
                     style = MaterialTheme.typography.labelMedium
                 )
                 Slider(

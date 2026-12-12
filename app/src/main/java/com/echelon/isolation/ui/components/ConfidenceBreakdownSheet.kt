@@ -78,15 +78,15 @@ fun ConfidenceBreakdownSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 MetricTile(
-                    title = "Overall Conf",
-                    value = "${(utterance.overallConfidence * 100).toInt()}%",
-                    accent = confidenceColor(utterance.overallConfidence),
+                    title = "Conv Confidence",
+                    value = "${(utterance.conversationConfidence * 100).toInt()}%",
+                    accent = confidenceColor(utterance.conversationConfidence),
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(
-                    title = "Acoustic Clarity",
-                    value = "${(utterance.acousticClarity * 100).toInt()}%",
-                    accent = confidenceColor(utterance.acousticClarity),
+                    title = "Word Confidence",
+                    value = "${(utterance.overallConfidence * 100).toInt()}%",
+                    accent = confidenceColor(utterance.overallConfidence),
                     modifier = Modifier.weight(1f)
                 )
                 MetricTile(

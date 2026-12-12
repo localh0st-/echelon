@@ -11,6 +11,8 @@ import com.echelon.isolation.ai.OfflineBatchDecoder
 import com.echelon.isolation.ai.PixelTranslationEngine
 import com.echelon.isolation.ai.SongLookupAndReferenceEngine
 import com.echelon.isolation.audio.CrowdedRoomSimulator
+import com.echelon.isolation.audio.ExternalSpeakerState
+import com.echelon.isolation.audio.ExternalSpeakerTestPlayer
 import com.echelon.isolation.audio.IsolatedAudioPlayer
 import com.echelon.isolation.audio.PlatformPcmSpeechTranscriber
 import com.echelon.isolation.audio.RealtimeForegroundTranscriber
@@ -81,6 +83,7 @@ class IsolationCoordinator(private val context: Context) {
 
     private val singleMicEngine = SingleMicCaptureEngine(pixelOptimizer)
     private val audioPlayer = IsolatedAudioPlayer(pixelOptimizer)
+    private val externalSpeakerPlayer = ExternalSpeakerTestPlayer(context)
     private val foregroundTranscriber = RealtimeForegroundTranscriber(
         nanoSpeechEngine = nanoSpeechEngine,
         platformPcmTranscriber = platformPcmTranscriber
@@ -125,6 +128,7 @@ class IsolationCoordinator(private val context: Context) {
     val activeBatchEngineLabel: StateFlow<String> = batchProcessor.activeBatchEngineLabel
     val inverseCancellationState: StateFlow<InverseCancellationState> = batchProcessor.inverseState
     val playingUtteranceId: StateFlow<String?> = audioPlayer.playingUtteranceId
+    val externalSpeakerState: StateFlow<ExternalSpeakerState> = externalSpeakerPlayer.state
 
     @Volatile
     private var latestSnrDb: Float = 0f
@@ -734,8 +738,17 @@ class IsolationCoordinator(private val context: Context) {
         runCatching { context.stopService(intent) }
     }
 
+    fun toggleExternalSpeakerTest() {
+        externalSpeakerPlayer.togglePlay(scope)
+        val st = externalSpeakerPlayer.state.value
+        if (st.isPlaying) {
+            _statusBannerMessage.value = "Streaming spoken crowd test WAV → ${st.targetDeviceLabel}"
+        }
+    }
+
     fun release() {
         stopCapture()
+        externalSpeakerPlayer.stop()
         audioPlayer.release()
         nanoSpeechEngine.release()
     }

@@ -38,6 +38,7 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
     val activeBatchEngineLabel: StateFlow<String> = coordinator.activeBatchEngineLabel
     val inverseCancellationState = coordinator.inverseCancellationState
     val playingUtteranceId: StateFlow<String?> = coordinator.playingUtteranceId
+    val externalSpeakerState = coordinator.externalSpeakerState
     val statusBannerMessage: StateFlow<String?> = coordinator.statusBannerMessage
 
     private val _selectedTab = MutableStateFlow(DashboardTab.TRANSCRIPTS)
@@ -64,9 +65,9 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
         _filterMode,
         settings
     ) { threads, filter, appSettings ->
-        val minConf = appSettings.minConfidenceFilter
+        val minConvConf = appSettings.minConfidenceFilter
         threads.mapNotNull { thread ->
-            val filteredUtterances = thread.utterances.filter { it.overallConfidence >= minConf }
+            val filteredUtterances = thread.utterances.filter { it.conversationConfidence >= minConvConf }
             val adjusted = if (filteredUtterances.size == thread.utterances.size) {
                 thread
             } else if (filteredUtterances.isEmpty()) {
@@ -78,7 +79,7 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
             when (filter) {
                 ThreadFilterMode.ALL -> adjusted
                 ThreadFilterMode.HIGH_CONFIDENCE -> {
-                    if (adjusted.averageConfidence >= 0.70f || adjusted.isPinnedToForeground) adjusted else null
+                    if (adjusted.conversationConfidence >= 0.70f || adjusted.isPinnedToForeground) adjusted else null
                 }
                 ThreadFilterMode.FOCUSED -> {
                     if (!adjusted.isMuted || adjusted.isPinnedToForeground) adjusted else null
@@ -92,13 +93,13 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
         _filterMode,
         settings
     ) { entries, filter, appSettings ->
-        val minConf = appSettings.minConfidenceFilter
+        val minConvConf = appSettings.minConfidenceFilter
         entries.filter { entry ->
-            val passesMin = entry.utterance.overallConfidence >= minConf
+            val passesMin = entry.utterance.conversationConfidence >= minConvConf
             val passesMode = when (filter) {
                 ThreadFilterMode.ALL -> true
-                ThreadFilterMode.HIGH_CONFIDENCE -> entry.utterance.overallConfidence >= 0.70f || entry.isForeground
-                ThreadFilterMode.FOCUSED -> entry.isForeground || entry.utterance.overallConfidence >= 0.55f
+                ThreadFilterMode.HIGH_CONFIDENCE -> entry.utterance.conversationConfidence >= 0.70f || entry.isForeground
+                ThreadFilterMode.FOCUSED -> entry.isForeground || entry.utterance.conversationConfidence >= 0.55f
             }
             passesMin && passesMode
         }.asReversed()
@@ -111,6 +112,8 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
     fun startLiveMic() = coordinator.startLiveMicrophone()
 
     fun startCrowdSimulator() = coordinator.startCrowdSimulator()
+
+    fun toggleExternalSpeakerTest() = coordinator.toggleExternalSpeakerTest()
 
     fun triggerPostHocSongLookupAndReClean() = coordinator.triggerPostHocSongLookupAndReClean()
 
@@ -171,9 +174,10 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
             topicHint = entry.topicHint,
             colorIndex = entry.colorIndex,
             meanPitchHz = 0f,
-            proximityLabel = if (entry.isForeground) "Foreground" else "Background",
+            signalLevelLabel = if (entry.isForeground) "Dominant" else "Background",
             voiceprint = FloatArray(0),
             utterances = listOf(entry.utterance),
+            conversationConfidence = entry.utterance.conversationConfidence,
             averageConfidence = entry.utterance.overallConfidence,
             isPinnedToForeground = entry.isForeground,
             isMuted = false,

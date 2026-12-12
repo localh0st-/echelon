@@ -39,7 +39,7 @@ class SongLookupAndTranslationTest {
                   "content": {
                     "parts": [
                       {
-                        "text": "{\"ambientSummary\":\"Café with music\",\"backgroundSong\":{\"songDetected\":true,\"title\":\"Dreams\",\"artist\":\"Fleetwood Mac\",\"confidence\":0.91,\"estimatedPositionSec\":42.5},\"utterances\":[{\"speakerId\":\"SPK_1\",\"speakerDescriptor\":\"Booth Left\",\"role\":\"BACKGROUND\",\"startOffsetMs\":0,\"endOffsetMs\":2400,\"transcript\":\"Nuestro vuelo cambió a la puerta B14\",\"detectedLanguage\":\"es\",\"translatedText\":\"Our flight changed to gate B14\",\"overallConfidence\":0.84,\"acousticClarity\":0.71,\"overlapSeverity\":\"MODERATE\",\"spans\":[{\"text\":\"Nuestro vuelo cambió\",\"confidence\":0.90,\"isAiDecoded\":false},{\"text\":\"a la puerta B14\",\"confidence\":0.68,\"isAiDecoded\":true}]}]}"
+                        "text": "{\"ambientSummary\":\"Café with music\",\"backgroundSong\":{\"songDetected\":true,\"title\":\"Dreams\",\"artist\":\"Fleetwood Mac\",\"confidence\":0.91,\"estimatedPositionSec\":42.5},\"utterances\":[{\"speakerId\":\"SPK_1\",\"speakerDescriptor\":\"Alto Voice • Travel Plans\",\"role\":\"BACKGROUND\",\"startOffsetMs\":0,\"endOffsetMs\":2400,\"transcript\":\"Nuestro vuelo cambió a la puerta B14\",\"detectedLanguage\":\"es\",\"translatedText\":\"Our flight changed to gate B14\",\"conversationConfidence\":0.92,\"overallConfidence\":0.84,\"acousticClarity\":0.71,\"overlapSeverity\":\"MODERATE\",\"spans\":[{\"text\":\"Nuestro vuelo cambió\",\"confidence\":0.90,\"isAiDecoded\":false},{\"text\":\"a la puerta B14\",\"confidence\":0.68,\"isAiDecoded\":true}]}]}"
                       }
                     ]
                   }
@@ -55,6 +55,7 @@ class SongLookupAndTranslationTest {
         val utt = parsed.utterances.first()
         assertEquals("es", utt.detectedLanguage)
         assertEquals("Our flight changed to gate B14", utt.translatedText)
+        assertEquals(0.92f, utt.conversationConfidence ?: 0f, 0.001f)
     }
 
     @Test
