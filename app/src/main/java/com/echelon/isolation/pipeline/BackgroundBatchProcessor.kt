@@ -47,6 +47,8 @@ class BackgroundBatchProcessor(
     private val translationEngine: PixelTranslationEngine,
     private val simulator: CrowdedRoomSimulator,
     private val pixelOptimizer: Pixel11ProOptimizer,
+    private val apiUsageTracker: com.echelon.isolation.ai.ApiUsageTracker,
+    private val onQuotaAlert: (String) -> Unit = {},
     private val sampleRate: Int = 16000
 ) {
     // 24-second circular buffer enabling after-the-fact (post-hoc) song alignment & inverse-wave re-cleaning
@@ -211,19 +213,22 @@ class BackgroundBatchProcessor(
             } else {
                 songEngine.clearActiveSong()
             }
-        } else if (settings.geminiApiKey.isNotBlank()) {
-            val probe = snapRaw.takeLast(minOf(snapRaw.size, sampleRate * 5)).toShortArray()
-            val found = songEngine.identifyAndFetchReference(
-                samplePcm = probe,
-                apiKey = settings.geminiApiKey,
-                preferredModel = settings.geminiModel,
-                sampleRate = sampleRate
-            )
-            if (found == null) {
+        } else {
+            val gate = apiUsageTracker.checkQuotaGate(settings)
+            if (gate.allowed) {
+                val probe = snapRaw.takeLast(minOf(snapRaw.size, sampleRate * 5)).toShortArray()
+                val found = songEngine.identifyAndFetchReference(
+                    samplePcm = probe,
+                    apiKey = settings.geminiApiKey,
+                    preferredModel = settings.geminiModel,
+                    sampleRate = sampleRate
+                )
+                if (found == null) {
+                    songEngine.clearActiveSong()
+                }
+            } else {
                 songEngine.clearActiveSong()
             }
-        } else {
-            songEngine.clearActiveSong()
         }
 
         lastSongLookupMs = System.currentTimeMillis()
@@ -261,7 +266,8 @@ class BackgroundBatchProcessor(
         onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
         // Optional post-hoc song lookup on first 6s of imported recording before chunking
-        if (settings.enableSongLookupAndCancel && settings.geminiApiKey.isNotBlank() && fullPcm.size >= sampleRate * 2) {
+        val importGate = apiUsageTracker.checkQuotaGate(settings)
+        if (settings.enableSongLookupAndCancel && importGate.allowed && fullPcm.size >= sampleRate * 2) {
             _inverseState.update { it.copy(isLookingUpSong = true, statusDetail = "Scanning imported audio for background music…") }
             val probe = fullPcm.copyOfRange(0, minOf(fullPcm.size, sampleRate * 6))
             songEngine.identifyAndFetchReference(probe, settings.geminiApiKey, settings.geminiModel, sampleRate)
@@ -410,7 +416,8 @@ class BackgroundBatchProcessor(
         }
         pruneOldStems()
 
-        val shouldCallCloudGemini = !isSimulation && settings.geminiApiKey.isNotBlank()
+        val quotaDecision = if (!isSimulation) apiUsageTracker.checkQuotaGate(settings) else null
+        val shouldCallCloudGemini = !isSimulation && (quotaDecision?.allowed == true)
         if (shouldCallCloudGemini) {
             val nanoDrafts = mutableMapOf<String, String>()
             if (settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value) {
@@ -504,11 +511,19 @@ class BackgroundBatchProcessor(
                 }
                 is GeminiDecodeResult.Failure -> {
                     _activeBatchEngineLabel.value = "On-Device Fallback (${result.reason})"
+                    if (result.isBillingOrQuotaExhausted) {
+                        onQuotaAlert("Gemini billing/quota limit reached — switched to On-Device mode.")
+                    }
                 }
             }
         }
 
         // On-device ASR (Tensor G6 Gemini Nano v4 -> Android SpeechRecognizer EXTRA_AUDIO_SOURCE Pipe)
+        val offlineApiKey = if (!isSimulation && apiUsageTracker.checkQuotaGate(settings).allowed) {
+            settings.geminiApiKey
+        } else {
+            ""
+        }
         val offlineDecoded = offlineDecoder.decodeOfflineBatch(
             separation = separation,
             normalizedStemsByCluster = normalizedStems,
@@ -517,12 +532,14 @@ class BackgroundBatchProcessor(
             useGeminiNano = settings.useGeminiNanoOnDevice,
             enableTranslation = settings.enableTranslation,
             targetLanguageCode = settings.targetLanguageCode,
-            apiKey = settings.geminiApiKey,
+            apiKey = offlineApiKey,
             preferredModel = settings.geminiModel
         )
 
         _activeBatchEngineLabel.value = when {
             isSimulation -> "Venue Simulator + Inverse Wave"
+            quotaDecision != null && !quotaDecision.allowed && settings.isCloudApiActive ->
+                "On-Device (${quotaDecision.state.label})"
             settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value -> "Gemini Nano v4 Stem ASR"
             else -> "Pixel Pipe Stem ASR"
         }
@@ -644,13 +661,16 @@ class BackgroundBatchProcessor(
                 !settings.enableTranslation -> null
                 detectedLang.equals(settings.targetLanguageCode, ignoreCase = true) -> null
                 dto.translatedText.isNotBlank() -> dto.translatedText.trim()
-                else -> translationEngine.translateIfNeeded(
-                    text = cleanTranscript,
-                    detectedLanguageHint = detectedLang,
-                    targetLanguageCode = settings.targetLanguageCode,
-                    apiKey = settings.geminiApiKey,
-                    preferredModel = settings.geminiModel
-                ).translatedText
+                else -> {
+                    val trApiKey = if (apiUsageTracker.checkQuotaGate(settings).allowed) settings.geminiApiKey else ""
+                    translationEngine.translateIfNeeded(
+                        text = cleanTranscript,
+                        detectedLanguageHint = detectedLang,
+                        targetLanguageCode = settings.targetLanguageCode,
+                        apiKey = trApiKey,
+                        preferredModel = settings.geminiModel
+                    ).translatedText
+                }
             }
 
             val matchedCluster = findClosestClusterForUtterance(dto, clusters)

@@ -64,11 +64,13 @@ sealed class GeminiDecodeResult {
 
     data class Failure(
         val reason: String,
-        val isAuthError: Boolean = false
+        val isAuthError: Boolean = false,
+        val isBillingOrQuotaExhausted: Boolean = false
     ) : GeminiDecodeResult()
 }
 
 class GeminiOverlapDecoder(
+    private val apiUsageTracker: ApiUsageTracker? = null,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(28, TimeUnit.SECONDS)
@@ -99,6 +101,12 @@ class GeminiOverlapDecoder(
             try {
                 client.newCall(request).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
+                    apiUsageTracker?.recordCall(
+                        modelId = "models.list",
+                        purpose = "Key Verify",
+                        httpCode = resp.code,
+                        rawResponseBody = null
+                    )
                     if (!resp.isSuccessful) {
                         val msg = if (resp.code == 401 || resp.code == 403) {
                             "API key rejected (HTTP ${resp.code}). Verify key permissions in Google AI Studio."
@@ -129,6 +137,12 @@ class GeminiOverlapDecoder(
                     )
                 }
             } catch (t: Throwable) {
+                apiUsageTracker?.recordCall(
+                    modelId = "models.list",
+                    purpose = "Key Verify",
+                    httpCode = 0,
+                    errorDetail = t.message
+                )
                 KeyVerificationResult(
                     isValid = false,
                     recommendedModel = null,
@@ -175,9 +189,10 @@ class GeminiOverlapDecoder(
         val mediaType = "application/json; charset=utf-8".toMediaType()
 
         var lastError = "Unable to decode audio batch"
+        var billingOrDailyExhausted = false
         val triedModels = mutableSetOf<String>()
 
-        suspend fun tryModel(modelId: String): GeminiDecodeResult? {
+        suspend fun tryModel(modelId: String, hasFreeTierFallbackRemaining: Boolean): GeminiDecodeResult? {
             if (!triedModels.add(modelId)) return null
             val url = "$BASE_URL/models/$modelId:generateContent"
             val request = Request.Builder()
@@ -189,6 +204,16 @@ class GeminiOverlapDecoder(
             try {
                 client.newCall(request).execute().use { resp ->
                     val rawBody = resp.body?.string().orEmpty()
+                    val retryAfterSec = resp.header("Retry-After")?.trim()?.toIntOrNull()
+                    val classification = apiUsageTracker?.recordCall(
+                        modelId = modelId,
+                        purpose = "Overlap Batch",
+                        httpCode = resp.code,
+                        rawResponseBody = rawBody,
+                        retryAfterSec = retryAfterSec,
+                        hasFreeTierFallbackRemaining = hasFreeTierFallbackRemaining
+                    ) ?: QuotaErrorClassification.NONE
+
                     when {
                         resp.isSuccessful -> {
                             val parsed = extractBatchResponseFromApiBody(rawBody)
@@ -201,6 +226,21 @@ class GeminiOverlapDecoder(
                                 lastError = "Gemini returned unparseable JSON payload"
                             }
                         }
+                        classification == QuotaErrorClassification.BILLING_QUOTA_EXHAUSTED -> {
+                            billingOrDailyExhausted = true
+                            val detail = ApiUsageTracker.extractApiErrorMessage(rawBody)
+                            lastError = if (!detail.isNullOrBlank()) {
+                                "Billing quota hit: ${detail.take(90)}"
+                            } else {
+                                "API key billing quota exhausted (HTTP ${resp.code})"
+                            }
+                            return GeminiDecodeResult.Failure(lastError, isAuthError = false, isBillingOrQuotaExhausted = true)
+                        }
+                        classification == QuotaErrorClassification.DAILY_QUOTA_EXHAUSTED -> {
+                            billingOrDailyExhausted = true
+                            lastError = "Daily API quota exhausted (HTTP 429) — using on-device mode"
+                            return GeminiDecodeResult.Failure(lastError, isAuthError = false, isBillingOrQuotaExhausted = true)
+                        }
                         resp.code == 404 -> {
                             lastError = "Model $modelId unavailable (HTTP 404)"
                         }
@@ -208,7 +248,6 @@ class GeminiOverlapDecoder(
                             lastError = "Rate limit reached on $modelId (HTTP 429) — falling back"
                         }
                         resp.code == 401 || resp.code == 403 -> {
-                            // Paid-only models (e.g. Neon/Carbon on a Free-tier key) may return 403; try lighter models before failing
                             lastError = "Access denied on $modelId (HTTP ${resp.code})"
                         }
                         else -> {
@@ -217,24 +256,41 @@ class GeminiOverlapDecoder(
                     }
                 }
             } catch (t: Throwable) {
+                apiUsageTracker?.recordCall(
+                    modelId = modelId,
+                    purpose = "Overlap Batch",
+                    httpCode = 0,
+                    errorDetail = t.message
+                )
                 lastError = "Network error: ${t.message ?: "request failed"}"
             }
             return null
         }
 
-        for (modelId in candidates) {
-            tryModel(modelId)?.let { return@withContext it }
+        for (i in candidates.indices) {
+            val modelId = candidates[i]
+            val hasFreeFallback = candidates.drop(i + 1).any { next ->
+                val lower = next.lowercase()
+                lower.contains("hydrogen") || lower.contains("flash")
+            }
+            tryModel(modelId, hasFreeTierFallbackRemaining = hasFreeFallback)?.let { return@withContext it }
+            if (billingOrDailyExhausted) break
         }
 
-        // Dynamic /v1beta/models discovery fallback if hardcoded IDs were not found
-        val discovery = verifyKeyAndDiscoverModels(trimmedKey)
-        if (discovery.isValid) {
-            for (discovered in discovery.availableModels.take(3)) {
-                tryModel(discovered)?.let { return@withContext it }
+        // Dynamic /v1beta/models discovery fallback if hardcoded IDs were not found (skip if billing/quota hit)
+        if (!billingOrDailyExhausted) {
+            val discovery = verifyKeyAndDiscoverModels(trimmedKey)
+            if (discovery.isValid) {
+                val extra = discovery.availableModels.take(3)
+                for (j in extra.indices) {
+                    tryModel(extra[j], hasFreeTierFallbackRemaining = j < extra.lastIndex)
+                        ?.let { return@withContext it }
+                    if (billingOrDailyExhausted) break
+                }
             }
         }
 
-        GeminiDecodeResult.Failure(lastError)
+        GeminiDecodeResult.Failure(lastError, isBillingOrQuotaExhausted = billingOrDailyExhausted)
     }
 
     private fun resolveCandidateModels(preferredModel: String): List<String> {

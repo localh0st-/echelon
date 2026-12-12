@@ -25,6 +25,7 @@ val ConfMediumText = Color(0xFFFDE68A)
 val ConfAiViolet = Color(0xFFA78BFA)
 val ConfAiText = Color(0xFFDDD6FE)
 val ConfAiHighlightBg = Color(0xFF2B1F48)
+val ConfLowRose = Color(0xFFF43F5E)
 
 // Distinct Calm Conversation Lane Colors
 val LanePalette = listOf(

@@ -40,6 +40,7 @@ data class TranslationResult(
  */
 class PixelTranslationEngine(
     private val context: Context,
+    private val apiUsageTracker: ApiUsageTracker? = null,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
@@ -167,14 +168,29 @@ class PixelTranslationEngine(
 
         runCatching {
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
                 val raw = resp.body?.string().orEmpty()
+                val retryAfterSec = resp.header("Retry-After")?.trim()?.toIntOrNull()
+                apiUsageTracker?.recordCall(
+                    modelId = modelId,
+                    purpose = "Translation",
+                    httpCode = resp.code,
+                    rawResponseBody = raw,
+                    retryAfterSec = retryAfterSec
+                )
+                if (!resp.isSuccessful) return@use null
                 val root = json.parseToJsonElement(raw).jsonObject
                 root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
                     ?.get("content")?.jsonObject
                     ?.get("parts")?.jsonArray?.firstOrNull()?.jsonObject
                     ?.get("text")?.jsonPrimitive?.contentOrNull?.trim()
             }
+        }.onFailure { t ->
+            apiUsageTracker?.recordCall(
+                modelId = modelId,
+                purpose = "Translation",
+                httpCode = 0,
+                errorDetail = t.message
+            )
         }.getOrNull()
     }
 

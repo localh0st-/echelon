@@ -1,27 +1,33 @@
-# Installing & Using Echelon v0.4.0 (Pre-Release) on Google Pixel 11 Pro
+# Installing & Using Echelon v0.5.0 (Pre-Release) on Google Pixel 11 Pro
 
-> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` initial build -> `v0.2.0` transcriptions feed -> `v0.3.0` post-hoc song inverse wave, ANC fallback & translation -> **`v0.4.0`** dual conversation/word confidence, non-spatial labels, Gemini 4 Hydrogen/Neon/Carbon & external speaker test). `1.0.0` is reserved for the final release.
+> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> **`v0.5.0`** API usage metering, default-off Cloud API toggle, billing/quota guardrails & in-app Field Guide). `1.0.0` is reserved for the final release.
 
 ## 1. Installing / Updating the APK
-1. Download **`Echelon-v0.4.0-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
-2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 5`, installs cleanly over any previous build).
+1. Download **`Echelon-v0.5.0-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
+2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 6`, installs cleanly over any previous build).
 3. Open **Echelon** and grant **Microphone** permission when tapping **Start Live Mic**.
 
-## 2. What's New in `v0.4.0-pixel11pro`
-- **Dual Confidence Ratings (Conversation Confidence + Word Confidence)**:
-  - **Conversation Confidence (`XX% conv`)** is now the primary confidence score on every lane card, transcript row, and the **Minimum Conversation Confidence** filter in Settings — measuring how certain Echelon is that an isolated lane is a real, coherent conversation thread (rather than bleed, noise, or fragmented overlap).
-  - **Word Confidence (`XX% words`)** is kept alongside it on every utterance and inside the **Confidence Breakdown** bottom sheet, together with per-span `✦AI` contextual reconstruction markers and Stem SNR.
-- **Honest Non-Spatial Single-Mic Labels**:
-  - Removed speculative room positions (`Booth Left`, `Counter Table`, `Patio Door`, distances in meters). Lanes now use honest acoustic descriptors based on vocal register, topic, and relative signal strength (`Dominant`, `Mid-level`, `Faint`).
-- **Gemini 4 (`Hydrogen`, `Neon`, `Carbon`) & Custom Model Support**:
-  - Open **Settings -> Gemini API Key & Model** to pick **`gemini-4-hydrogen`**, **`gemini-4-neon`**, **`gemini-4-carbon`**, **`gemini-3.8-flash`**, **`gemini-3.6-flash`**, or enter any custom model ID.
-  - All three Gemini 4 models support audio input with a **1,048,576-token unified context window** and **65,536-token synchronous max output**.
-  - **Tier note**: `gemini-4-hydrogen` offers a rate-limited Free tier (and Paid tier), while **`gemini-4-neon`** and **`gemini-4-carbon`** require a **Paid-tier** Google AI Studio API key. If a request hits HTTP `429` (rate limit) or `403` (tier restriction), Echelon automatically falls back to lighter available models and then on-device Gemini Nano / Speech Pipe ASR.
-- **External Speaker Real-World Test & Standalone Test Audio Samples**:
-  - Pair a Bluetooth or USB speaker, place it a few feet from your Pixel 11 Pro, tap **Start Live Mic**, and tap the **Speaker icon** in the top bar to stream a realistic multi-conversation + café music WAV test track out to the external speaker while Echelon captures and isolates it acoustically.
-  - You can also download the 3 standalone 16 kHz WAV files from the **`Test Audio Samples/`** subfolder in this Google Drive folder (`echelon_test_crowded_cafe_mix.wav`, `echelon_test_crowded_cafe_no_music.wav`, and `echelon_test_venue_music_reference.wav`) to play from a laptop/external speaker or import directly via the **WAV** button in the top bar.
+## 2. What's New in `v0.5.0-pixel11pro`
+- **Cloud API Disabled by Default + 1-Tap Dashboard Toggle**:
+  - Echelon starts with **Cloud Gemini API OFF** so zero cloud API calls happen unexpectedly.
+  - Flip the **Cloud API** switch directly on the main dashboard bar (or in Settings) to enable/pause Cloud AI at any time while keeping your Titan M3 StrongBox-encrypted key safely stored.
+- **Live API Call Usage Metering**:
+  - Right on the main dashboard bar (and expanded in **Settings -> API Call Usage & Quota Status**), see live **Session Calls**, rolling **RPM (Requests/Min)**, **Input/Output Tokens** parsed from Gemini's `usageMetadata`, **Today's Calls (RPD)**, **Estimated Paid USD Spend**, and last active model/status.
+- **API Key Quota & Billing Exhaustion Handling**:
+  - Pick a 1-tap preset (**Free Safe: 8 RPM / 200d**, **Budget: $1/day**, **Heavy: $5/day**, or **Unlimited**) or dial custom **Max RPM**, **Daily Call Cap (RPD)**, and **Daily Spend Cap (USD)** sliders.
+  - **Temporary `429` rate limits** trigger an automatic cooldown timer (respecting `Retry-After` or 15s→180s backoff) and auto-resume.
+  - **Paid-only model restrictions** (`gemini-4-neon` / `gemini-4-carbon` on a Free key) automatically fall back to Free-tier `gemini-4-hydrogen` / Flash models first.
+  - **Account billing quota exhaustion** (HTTP `402`, spending limit, billing disabled, or `"exceeded your current quota"`) immediately latches a **Billing Quota Lock**, stops all doomed retries, switches cleanly to **100% On-Device Mode** (Gemini Nano v4 + Speech Pipe ASR), and clears automatically when you update your key, switch models, or tap **Clear Lock**.
+- **In-App Field Guide (`?` Icon)**:
+  - Tap the **`?` icon** in the top bar (or **Open Field Guide** in Settings) for a calm, filterable reference explaining every icon, confidence badge (`XX% conv`, `XX% words`, `✦AI`), acoustic level, quota guardrail, and setting.
 
-## 3. Core Capabilities (from `v0.1.0`–`v0.3.0`)
+## 3. Highlights from `v0.4.0`
+- **Dual Confidence Ratings**: Primary **Conversation Confidence (`XX% conv`)** + **Word Confidence (`XX% words`)** + `✦AI` reconstructed words.
+- **Honest Non-Spatial Single-Mic Labels**: Vocal register, topic, and signal level (`Dominant`, `Mid-level`, `Faint`) instead of speculative room coordinates.
+- **Gemini 4 (`Hydrogen`, `Neon`, `Carbon`) & Custom Models**: Quick chips + custom model ID input in Settings.
+- **External Speaker Real-World Test & Standalone WAV Samples**: Top-bar **Speaker** button streams a bundled overlapping-speech + café music WAV to a paired Bluetooth/USB speaker, plus 3 standalone WAV tracks in the Drive **`Test Audio Samples/`** subfolder.
+
+## 4. Core Capabilities (from `v0.1.0`–`v0.3.0`)
 - **Post-Hoc Song Lookup & Inverse Wave Subtraction**: 24-second circular raw PCM buffer + Gemini Audio ID + free Apple iTunes preview lookup + two-pass NLMS room-impulse inverse wave cancellation (`Identify Song & Re-Clean`).
 - **ANC-Style Blind Anti-Phase Fallback**: Automatic delayed-reference NLMS Adaptive Line Enhancer (`AncFallbackCanceller`) whenever a song match fails or is unavailable.
 - **Time-Domain Voice Peeling**: Subtracts phase-matched foreground speech from the background buffer (`VoicePeelCanceller`).

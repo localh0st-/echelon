@@ -60,6 +60,7 @@ data class PostHocCancellationOutcome(
  */
 class SongLookupAndReferenceEngine(
     private val context: Context,
+    private val apiUsageTracker: ApiUsageTracker? = null,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
@@ -323,20 +324,48 @@ class SongLookupAndReferenceEngine(
 
         val candidates = (listOf(modelId) + GeminiOverlapDecoder.DEFAULT_CANDIDATE_MODELS).distinct()
         val mediaType = "application/json; charset=utf-8".toMediaType()
-        for (cand in candidates) {
+        for (i in candidates.indices) {
+            val cand = candidates[i]
+            val hasFreeFallback = candidates.drop(i + 1).any { next ->
+                val lower = next.lowercase()
+                lower.contains("hydrogen") || lower.contains("flash")
+            }
             val req = Request.Builder()
                 .url("https://generativelanguage.googleapis.com/v1beta/models/$cand:generateContent")
                 .header("x-goog-api-key", apiKey.trim())
                 .post(payload.toRequestBody(mediaType))
                 .build()
+            var shouldStopLoop = false
             val parsed = runCatching {
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@use null
                     val body = resp.body?.string().orEmpty()
+                    val retryAfterSec = resp.header("Retry-After")?.trim()?.toIntOrNull()
+                    val classification = apiUsageTracker?.recordCall(
+                        modelId = cand,
+                        purpose = "Song ID",
+                        httpCode = resp.code,
+                        rawResponseBody = body,
+                        retryAfterSec = retryAfterSec,
+                        hasFreeTierFallbackRemaining = hasFreeFallback
+                    ) ?: QuotaErrorClassification.NONE
+                    if (classification == QuotaErrorClassification.BILLING_QUOTA_EXHAUSTED ||
+                        classification == QuotaErrorClassification.DAILY_QUOTA_EXHAUSTED
+                    ) {
+                        shouldStopLoop = true
+                    }
+                    if (!resp.isSuccessful) return@use null
                     parseSongLookupApiBody(body)
                 }
+            }.onFailure { t ->
+                apiUsageTracker?.recordCall(
+                    modelId = cand,
+                    purpose = "Song ID",
+                    httpCode = 0,
+                    errorDetail = t.message
+                )
             }.getOrNull()
             if (parsed != null) return parsed
+            if (shouldStopLoop) return null
         }
         return null
     }

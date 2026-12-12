@@ -1,5 +1,7 @@
 package com.echelon.isolation.ui.screens
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -11,8 +13,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
@@ -23,6 +27,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -37,17 +42,25 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.echelon.isolation.ai.ApiUsageTracker
 import com.echelon.isolation.ai.KeyVerificationResult
 import com.echelon.isolation.ai.PixelTranslationEngine
+import com.echelon.isolation.model.ApiUsageSnapshot
 import com.echelon.isolation.model.AppSettings
 import com.echelon.isolation.model.MicDirectionPreset
 import com.echelon.isolation.model.PixelHardwareProfile
+import com.echelon.isolation.model.QuotaState
 import com.echelon.isolation.ui.theme.AccentTeal
+import com.echelon.isolation.ui.theme.CardSurfaceElevated
 import com.echelon.isolation.ui.theme.ConfHighEmerald
+import com.echelon.isolation.ui.theme.ConfLowRose
+import com.echelon.isolation.ui.theme.ConfMediumAmber
 import com.echelon.isolation.ui.theme.HairlineBorder
 import com.echelon.isolation.ui.theme.OledTrueBlack
 import com.echelon.isolation.ui.theme.TextSecondary
@@ -57,14 +70,30 @@ import com.echelon.isolation.ui.theme.TextSecondary
 fun SettingsBottomSheet(
     settings: AppSettings,
     hardwareProfile: PixelHardwareProfile,
+    apiUsage: ApiUsageSnapshot,
     keyVerification: KeyVerificationResult?,
     isVerifyingKey: Boolean,
     onUpdateSettings: (AppSettings) -> Unit,
+    onToggleCloudApi: (Boolean) -> Unit,
+    onClearQuotaLocks: () -> Unit,
+    onResetUsageCounters: () -> Unit,
+    onOpenHelpGuide: () -> Unit,
     onVerifyKey: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var apiKeyDraft by remember(settings.geminiApiKey) { mutableStateOf(settings.geminiApiKey) }
     var showKey by remember { mutableStateOf(false) }
+
+    val (quotaState, quotaDetail) = apiUsage.evaluateQuota(settings)
+    val quotaColor = when (quotaState) {
+        QuotaState.BILLING_EXHAUSTED,
+        QuotaState.DAILY_CAP_REACHED,
+        QuotaState.BUDGET_CAP_REACHED -> ConfLowRose
+        QuotaState.COOLDOWN_429,
+        QuotaState.THROTTLED_RPM,
+        QuotaState.APPROACHING -> ConfMediumAmber
+        QuotaState.OK -> ConfHighEmerald
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -78,15 +107,256 @@ fun SettingsBottomSheet(
                 .padding(bottom = 32.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            Text(
-                text = "Echelon & Pixel 11 Pro Settings",
-                style = MaterialTheme.typography.titleLarge
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Echelon & Pixel 11 Pro Settings",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            OutlinedButton(
+                onClick = onOpenHelpGuide,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                    contentDescription = null,
+                    tint = AccentTeal,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Open Field Guide: Explain All Icons & Options")
+            }
+
+            HorizontalDivider(color = HairlineBorder)
 
             Text(
-                text = "Gemini Multimodal AI Overlap Decoder",
+                text = "Gemini Multimodal AI & API Quotas",
                 style = MaterialTheme.typography.titleMedium,
                 color = AccentTeal
+            )
+
+            SettingSwitchRow(
+                title = "Enable Cloud Gemini API Calls",
+                subtitle = "Disabled by default so zero cloud requests occur until enabled. Keeps your encrypted key saved when paused.",
+                checked = settings.cloudAiEnabled,
+                onCheckedChange = { wantEnable -> onToggleCloudApi(wantEnable) }
+            )
+
+            // Live API Usage, Billing & Quota Metering Card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(CardSurfaceElevated)
+                    .border(
+                        width = 1.dp,
+                        color = if (quotaState == QuotaState.BILLING_EXHAUSTED) ConfLowRose else HairlineBorder,
+                        shape = RoundedCornerShape(14.dp)
+                    )
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "API Call Usage & Quota Status",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = quotaState.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = quotaColor
+                    )
+                }
+
+                Text(
+                    text = "Session: ${apiUsage.sessionRequests} calls (${apiUsage.sessionSuccesses} ok, ${apiUsage.sessionRateLimited} 429s, ${apiUsage.sessionErrors} err) • ${apiUsage.requestsLastMinute} RPM",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                Text(
+                    text = "Tokens: ${ApiUsageTracker.formatCompactTokens(apiUsage.sessionInputTokens)} in / ${ApiUsageTracker.formatCompactTokens(apiUsage.sessionOutputTokens)} out • Session est: ${ApiUsageTracker.formatUsd(apiUsage.sessionEstimatedCostUsd)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextSecondary
+                )
+                Text(
+                    text = "Today: ${apiUsage.todayRequests}${if (settings.apiDailyRequestLimit > 0) "/${settings.apiDailyRequestLimit}" else ""} calls • ${ApiUsageTracker.formatCompactTokens(apiUsage.todayTotalTokens)} tok • Est: ${ApiUsageTracker.formatUsd(apiUsage.todayEstimatedCostUsd)}${if (settings.apiDailyBudgetUsd > 0f) "/${ApiUsageTracker.formatUsd(settings.apiDailyBudgetUsd.toDouble())}" else ""}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Last: ${apiUsage.lastStatusText}${if (apiUsage.lastModelUsed.isNotBlank()) " (${apiUsage.lastModelUsed})" else ""}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextSecondary
+                )
+
+                if (quotaState != QuotaState.OK) {
+                    Text(
+                        text = quotaDetail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = quotaColor
+                    )
+                }
+
+                if (settings.apiDailyRequestLimit > 0) {
+                    val ratio = (apiUsage.todayRequests.toFloat() / settings.apiDailyRequestLimit.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { if (apiUsage.isBillingQuotaExhausted) 1f else ratio },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(5.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = quotaColor,
+                        trackColor = Color(0xFF1A2029)
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (apiUsage.isBillingQuotaExhausted || apiUsage.isServerDailyQuotaExhausted || apiUsage.cooldownRemainingSec > 0) {
+                        OutlinedButton(
+                            onClick = onClearQuotaLocks,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Clear Quota Lock")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onResetUsageCounters,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Reset Counters")
+                    }
+                }
+            }
+
+            // Quota Guardrail Presets
+            Text(
+                text = "API Quota Guardrail Presets",
+                style = MaterialTheme.typography.labelMedium,
+                color = TextSecondary
+            )
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = settings.apiMaxRpm == 8 && settings.apiDailyRequestLimit == 200 && settings.apiDailyBudgetUsd == 0f,
+                    onClick = {
+                        onUpdateSettings(
+                            settings.copy(
+                                apiMaxRpm = 8,
+                                apiDailyRequestLimit = 200,
+                                apiDailyBudgetUsd = 0f,
+                                apiAutoFallbackOnQuota = true
+                            )
+                        )
+                    },
+                    label = { Text("Free Safe (8 RPM / 200d)") }
+                )
+                FilterChip(
+                    selected = settings.apiMaxRpm == 10 && settings.apiDailyRequestLimit == 250 && settings.apiDailyBudgetUsd == 1.0f,
+                    onClick = {
+                        onUpdateSettings(
+                            settings.copy(
+                                apiMaxRpm = 10,
+                                apiDailyRequestLimit = 250,
+                                apiDailyBudgetUsd = 1.0f,
+                                apiAutoFallbackOnQuota = true
+                            )
+                        )
+                    },
+                    label = { Text("Budget ($1/day)") }
+                )
+                FilterChip(
+                    selected = settings.apiMaxRpm == 25 && settings.apiDailyRequestLimit == 1500 && settings.apiDailyBudgetUsd == 5.0f,
+                    onClick = {
+                        onUpdateSettings(
+                            settings.copy(
+                                apiMaxRpm = 25,
+                                apiDailyRequestLimit = 1500,
+                                apiDailyBudgetUsd = 5.0f,
+                                apiAutoFallbackOnQuota = true
+                            )
+                        )
+                    },
+                    label = { Text("Heavy ($5/day)") }
+                )
+                FilterChip(
+                    selected = settings.apiMaxRpm == 0 && settings.apiDailyRequestLimit == 0 && settings.apiDailyBudgetUsd == 0f,
+                    onClick = {
+                        onUpdateSettings(
+                            settings.copy(
+                                apiMaxRpm = 0,
+                                apiDailyRequestLimit = 0,
+                                apiDailyBudgetUsd = 0f
+                            )
+                        )
+                    },
+                    label = { Text("Unlimited") }
+                )
+            }
+
+            Column {
+                Text(
+                    text = "Max Requests / Min (RPM): ${if (settings.apiMaxRpm == 0) "Unlimited" else "${settings.apiMaxRpm}/min"}",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = settings.apiMaxRpm.toFloat(),
+                    onValueChange = { onUpdateSettings(settings.copy(apiMaxRpm = it.toInt())) },
+                    valueRange = 0f..40f
+                )
+            }
+
+            Column {
+                Text(
+                    text = "Daily Call Cap (RPD): ${if (settings.apiDailyRequestLimit == 0) "Unlimited" else "${settings.apiDailyRequestLimit} calls/day"}",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = settings.apiDailyRequestLimit.toFloat().coerceAtMost(2000f),
+                    onValueChange = {
+                        val snapped = ((it.toInt() + 25) / 50) * 50
+                        onUpdateSettings(settings.copy(apiDailyRequestLimit = snapped))
+                    },
+                    valueRange = 0f..2000f
+                )
+            }
+
+            Column {
+                Text(
+                    text = "Daily Spend Cap (Est. Paid USD): ${if (settings.apiDailyBudgetUsd <= 0f) "Unlimited" else ApiUsageTracker.formatUsd(settings.apiDailyBudgetUsd.toDouble())}",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Slider(
+                    value = settings.apiDailyBudgetUsd.coerceIn(0f, 10f),
+                    onValueChange = {
+                        val rounded = (kotlin.math.round(it * 4f) / 4f)
+                        onUpdateSettings(settings.copy(apiDailyBudgetUsd = rounded))
+                    },
+                    valueRange = 0f..10f
+                )
+            }
+
+            SettingSwitchRow(
+                title = "Auto-Fallback to On-Device on Quota / Billing Hit",
+                subtitle = "Automatically switches to Gemini Nano / Speech Pipe ASR whenever RPM, daily cap, spend cap, 429 cooldown, or billing quota is reached",
+                checked = settings.apiAutoFallbackOnQuota,
+                onCheckedChange = { onUpdateSettings(settings.copy(apiAutoFallbackOnQuota = it)) }
             )
 
             OutlinedTextField(

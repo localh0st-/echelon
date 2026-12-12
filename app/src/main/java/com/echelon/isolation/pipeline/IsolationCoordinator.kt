@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import com.echelon.isolation.ai.ApiUsageTracker
 import com.echelon.isolation.ai.GeminiNanoSpeechEngine
 import com.echelon.isolation.ai.GeminiOverlapDecoder
 import com.echelon.isolation.ai.KeyVerificationResult
@@ -23,6 +24,7 @@ import com.echelon.isolation.dsp.MonoMultiSpeakerSeparator
 import com.echelon.isolation.dsp.RealtimeForegroundIsolator
 import com.echelon.isolation.dsp.VoicePeelCanceller
 import com.echelon.isolation.dsp.WavEncoder
+import com.echelon.isolation.model.ApiUsageSnapshot
 import com.echelon.isolation.model.AppSettings
 import com.echelon.isolation.model.ConversationThread
 import com.echelon.isolation.model.DecodedSpan
@@ -61,12 +63,13 @@ class IsolationCoordinator(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     private val securePrefs = SecurePreferences(context)
+    val apiUsageTracker = ApiUsageTracker(context)
     val pixelOptimizer = Pixel11ProOptimizer(context)
     val nanoSpeechEngine = GeminiNanoSpeechEngine(context)
     private val platformPcmTranscriber = PlatformPcmSpeechTranscriber(context)
-    private val geminiDecoder = GeminiOverlapDecoder()
-    private val songEngine = SongLookupAndReferenceEngine(context)
-    private val translationEngine = PixelTranslationEngine(context)
+    private val geminiDecoder = GeminiOverlapDecoder(apiUsageTracker = apiUsageTracker)
+    private val songEngine = SongLookupAndReferenceEngine(context, apiUsageTracker = apiUsageTracker)
+    private val translationEngine = PixelTranslationEngine(context, apiUsageTracker = apiUsageTracker)
     private val simulator = CrowdedRoomSimulator()
     private val offlineDecoder = OfflineBatchDecoder(
         nanoSpeechEngine = nanoSpeechEngine,
@@ -89,6 +92,9 @@ class IsolationCoordinator(private val context: Context) {
         platformPcmTranscriber = platformPcmTranscriber
     )
 
+    private val _statusBannerMessage = MutableStateFlow<String?>(null)
+    val statusBannerMessage: StateFlow<String?> = _statusBannerMessage.asStateFlow()
+
     private val batchProcessor = BackgroundBatchProcessor(
         context = context,
         speakerRegistry = speakerRegistry,
@@ -99,7 +105,9 @@ class IsolationCoordinator(private val context: Context) {
         songEngine = songEngine,
         translationEngine = translationEngine,
         simulator = simulator,
-        pixelOptimizer = pixelOptimizer
+        pixelOptimizer = pixelOptimizer,
+        apiUsageTracker = apiUsageTracker,
+        onQuotaAlert = { alert -> _statusBannerMessage.value = alert }
     )
 
     private val _settings = MutableStateFlow(securePrefs.loadSettings())
@@ -117,9 +125,6 @@ class IsolationCoordinator(private val context: Context) {
     private val _hardwareProfile = MutableStateFlow(refreshHardwareProfileSnapshot())
     val hardwareProfile: StateFlow<PixelHardwareProfile> = _hardwareProfile.asStateFlow()
 
-    private val _statusBannerMessage = MutableStateFlow<String?>(null)
-    val statusBannerMessage: StateFlow<String?> = _statusBannerMessage.asStateFlow()
-
     val backgroundThreads: StateFlow<List<ConversationThread>> = batchProcessor.threads
     val batchProgress: StateFlow<Float> = batchProcessor.batchProgress
     val secondsUntilNextBatch: StateFlow<Float> = batchProcessor.secondsUntilNextBatch
@@ -129,6 +134,7 @@ class IsolationCoordinator(private val context: Context) {
     val inverseCancellationState: StateFlow<InverseCancellationState> = batchProcessor.inverseState
     val playingUtteranceId: StateFlow<String?> = audioPlayer.playingUtteranceId
     val externalSpeakerState: StateFlow<ExternalSpeakerState> = externalSpeakerPlayer.state
+    val apiUsage: StateFlow<ApiUsageSnapshot> = apiUsageTracker.usage
 
     @Volatile
     private var latestSnrDb: Float = 0f
@@ -160,6 +166,12 @@ class IsolationCoordinator(private val context: Context) {
             while (isActive) {
                 delay(4_000L)
                 _hardwareProfile.value = refreshHardwareProfileSnapshot()
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                delay(1_000L)
+                apiUsageTracker.refreshRollingWindow()
             }
         }
     }
@@ -504,11 +516,16 @@ class IsolationCoordinator(private val context: Context) {
             !detectedLang.equals(curSettings.targetLanguageCode, ignoreCase = true)
         ) {
             scope.launch {
+                val fgApiKey = if (apiUsageTracker.checkQuotaGate(curSettings).allowed) {
+                    curSettings.geminiApiKey
+                } else {
+                    ""
+                }
                 val tr = translationEngine.translateIfNeeded(
                     text = clean,
                     detectedLanguageHint = detectedLang,
                     targetLanguageCode = curSettings.targetLanguageCode,
-                    apiKey = curSettings.geminiApiKey,
+                    apiKey = fgApiKey,
                     preferredModel = curSettings.geminiModel
                 )
                 val translated = tr.translatedText ?: return@launch
@@ -688,8 +705,12 @@ class IsolationCoordinator(private val context: Context) {
     }
 
     fun updateSettings(updated: AppSettings) {
+        val prev = _settings.value
         _settings.value = updated
         securePrefs.saveSettings(updated)
+        if (prev.geminiApiKey != updated.geminiApiKey || prev.geminiModel != updated.geminiModel) {
+            apiUsageTracker.clearQuotaLocks()
+        }
         if (!updated.liveHeadphoneSolo) {
             audioPlayer.stopLiveMonitoring()
         }
@@ -697,8 +718,44 @@ class IsolationCoordinator(private val context: Context) {
         _hardwareProfile.value = refreshHardwareProfileSnapshot()
     }
 
+    /**
+     * Toggles Cloud Gemini API calls on/off without clearing the encrypted key.
+     * Returns false if trying to enable when no API key is configured (caller can open Settings).
+     */
+    fun toggleCloudAiEnabled(enable: Boolean): Boolean {
+        val cur = _settings.value
+        if (enable && cur.geminiApiKey.isBlank()) {
+            _statusBannerMessage.value = "Add a Gemini API key in Settings to enable Cloud AI."
+            return false
+        }
+        if (enable) {
+            apiUsageTracker.clearQuotaLocks()
+        }
+        updateSettings(cur.copy(cloudAiEnabled = enable))
+        _statusBannerMessage.value = if (enable) {
+            "Cloud Gemini API enabled (${if (cur.geminiModel == "auto") "Auto" else cur.geminiModel})"
+        } else {
+            "Cloud Gemini API disabled — running 100% on-device"
+        }
+        return true
+    }
+
+    fun clearApiQuotaLocks() {
+        apiUsageTracker.clearQuotaLocks()
+        _statusBannerMessage.value = "API quota/billing lock cleared"
+    }
+
+    fun resetApiUsageCounters() {
+        apiUsageTracker.resetCounters()
+        _statusBannerMessage.value = "API usage counters reset"
+    }
+
     suspend fun verifyGeminiKey(apiKey: String): KeyVerificationResult {
-        return geminiDecoder.verifyKeyAndDiscoverModels(apiKey)
+        val result = geminiDecoder.verifyKeyAndDiscoverModels(apiKey)
+        if (result.isValid) {
+            apiUsageTracker.clearQuotaLocks()
+        }
+        return result
     }
 
     fun stopCapture() {

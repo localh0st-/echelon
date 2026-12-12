@@ -2,7 +2,7 @@
 
 **Single-Microphone Overlapping Conversation Isolator, Post-Hoc Song Inverse-Wave Canceller & Hybrid AI Decoder/Translator for Android — Optimized for Google Pixel 11 Pro**
 
-> **Release Track**: Pre-release builds follow `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> **`v0.4.0`**); `1.x.x` is reserved for the final production release.
+> **Release Track**: Pre-release builds follow `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> **`v0.5.0`**); `1.x.x` is reserved for the final production release.
 
 Echelon reduces sensory overload in crowded venues (cafés, bars, restaurants, conferences, transit) by splitting a **single microphone stream** into real-time foreground and interval-batched background pipelines:
 
@@ -22,7 +22,12 @@ Echelon reduces sensory overload in crowded venues (cafés, bars, restaurants, c
    - Tracks **Conversation Confidence** (primary metric: likelihood that a lane is a genuine, coherent, isolated conversation thread) alongside **Word / Transcript Confidence** (`0%–100%` + `✦AI` contextual reconstruction markers) and `LANG → TARGET` translations.
    - Supports **Gemini 4 (`gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`)**, Flash models, custom model IDs, and automatic `429`/tier fallback to lighter models and on-device Gemini Nano.
 
-4. **External Speaker Real-World Testing**
+4. **Cloud API Toggle (Disabled by Default), Live Usage Metering, Billing/Quota Guardrails & In-App Field Guide**
+   - **Disabled by Default & 1-Tap Dashboard Toggle**: Cloud Gemini API calls start **OFF** so zero requests happen unexpectedly. Flip the switch on the main dashboard (`ApiControlAndUsageBar`) or in Settings to pause/resume Cloud AI while keeping your Titan M3-encrypted key saved.
+   - **Live Usage & Quota Protection (`ApiUsageTracker`)**: Displays session calls, rolling RPM, input/output tokens from `usageMetadata`, daily RPD, and estimated USD spend. Supports 1-tap presets (`Free Safe`, `$1/day`, `$5/day`, `Unlimited`), RPM/RPD/budget caps, exponential `429` cooldown backoff (respecting `Retry-After`), and automatic **Billing Quota Lock** on HTTP `402`/billing exhaustion with seamless fallback to 100% on-device mode.
+   - **In-App Field Guide (`?` Button)**: Tap the `?` icon in the top bar (or from Settings) for a calm, categorized reference explaining every icon, badge, confidence rating, quota rule, and setting.
+
+5. **External Speaker Real-World Testing**
    - Built-in **External Speaker Test** (`ExternalSpeakerTestPlayer`) streams a bundled spoken multi-conversation + café music test WAV to a connected Bluetooth/USB speaker so you can test the live microphone acoustically in a real room.
    - Standalone 16 kHz WAV test tracks (crowded café mix, clean overlapping speech without music, and venue music reference) are provided separately in the project's Google Drive `Test Audio Samples/` folder.
 

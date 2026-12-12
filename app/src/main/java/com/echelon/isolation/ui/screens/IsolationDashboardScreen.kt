@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -67,6 +68,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.echelon.isolation.model.DashboardTab
 import com.echelon.isolation.pipeline.CaptureMode
 import com.echelon.isolation.ui.EchelonViewModel
+import com.echelon.isolation.ui.components.ApiControlAndUsageBar
 import com.echelon.isolation.ui.components.BatchCountdownHeader
 import com.echelon.isolation.ui.components.ConfidenceBreakdownSheet
 import com.echelon.isolation.ui.components.ConversationLaneCard
@@ -106,8 +108,10 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
     val inverseState by viewModel.inverseCancellationState.collectAsStateWithLifecycle()
     val playingUtteranceId by viewModel.playingUtteranceId.collectAsStateWithLifecycle()
     val externalSpeakerState by viewModel.externalSpeakerState.collectAsStateWithLifecycle()
+    val apiUsage by viewModel.apiUsage.collectAsStateWithLifecycle()
     val selectedBreakdown by viewModel.selectedUtteranceForSheet.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettingsSheet.collectAsStateWithLifecycle()
+    val showHelpGuide by viewModel.showHelpSheet.collectAsStateWithLifecycle()
     val keyVerification by viewModel.keyVerificationState.collectAsStateWithLifecycle()
     val isVerifyingKey by viewModel.isVerifyingKey.collectAsStateWithLifecycle()
     val statusBanner by viewModel.statusBannerMessage.collectAsStateWithLifecycle()
@@ -259,13 +263,13 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                         val modeLabel = when {
                             captureMode == CaptureMode.CROWD_SIMULATOR -> "Crowd Simulator Transcribing"
                             captureMode == CaptureMode.IMPORTING_FILE -> "Transcribing Imported WAV Audio…"
-                            settings.geminiApiKey.isNotBlank() -> "Hybrid Gemini AI + Speech Pipe ASR"
-                            hardwareProfile.isGeminiNanoAvailable -> "Gemini Nano v4 + Speech Pipe ASR"
-                            else -> "Pixel Zero-Conflict Speech Pipe ASR"
+                            settings.isCloudApiActive -> "Hybrid Gemini AI + Speech Pipe ASR"
+                            hardwareProfile.isGeminiNanoAvailable -> "On-Device Gemini Nano v4 + Speech Pipe"
+                            else -> "On-Device Pixel Speech Pipe ASR"
                         }
                         val modeColor = when {
                             captureMode == CaptureMode.CROWD_SIMULATOR -> ConfAiViolet
-                            settings.geminiApiKey.isNotBlank() -> ConfHighEmerald
+                            settings.isCloudApiActive -> ConfHighEmerald
                             else -> AccentTeal
                         }
                         Text(
@@ -305,6 +309,14 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                         )
                     }
 
+                    IconButton(onClick = { viewModel.openHelpGuide() }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                            contentDescription = "Open icons and options guide",
+                            tint = AccentTeal
+                        )
+                    }
+
                     IconButton(onClick = { viewModel.openSettings() }) {
                         Icon(
                             imageVector = Icons.Rounded.Settings,
@@ -323,6 +335,19 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         viewModel.cycleMicDirectionPreset()
                     }
+                )
+            }
+
+            item(key = "api_control_usage_bar") {
+                ApiControlAndUsageBar(
+                    settings = settings,
+                    usage = apiUsage,
+                    onToggleCloudApi = { enable ->
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        viewModel.toggleCloudAiEnabled(enable)
+                    },
+                    onOpenSettings = { viewModel.openSettings() },
+                    onClearQuotaLock = { viewModel.clearApiQuotaLocks() }
                 )
             }
 
@@ -466,13 +491,28 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
         )
     }
 
+    if (showHelpGuide) {
+        HelpAndGuideSheet(
+            onOpenSettings = { viewModel.openSettings() },
+            onDismiss = { viewModel.closeHelpGuide() }
+        )
+    }
+
     if (showSettings) {
         SettingsBottomSheet(
             settings = settings,
             hardwareProfile = hardwareProfile,
+            apiUsage = apiUsage,
             keyVerification = keyVerification,
             isVerifyingKey = isVerifyingKey,
             onUpdateSettings = { viewModel.updateSettings(it) },
+            onToggleCloudApi = { viewModel.toggleCloudAiEnabled(it) },
+            onClearQuotaLocks = { viewModel.clearApiQuotaLocks() },
+            onResetUsageCounters = { viewModel.resetApiUsageCounters() },
+            onOpenHelpGuide = {
+                viewModel.closeSettings()
+                viewModel.openHelpGuide()
+            },
             onVerifyKey = { viewModel.verifyGeminiKey(it) },
             onDismiss = { viewModel.closeSettings() }
         )

@@ -39,6 +39,7 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
     val inverseCancellationState = coordinator.inverseCancellationState
     val playingUtteranceId: StateFlow<String?> = coordinator.playingUtteranceId
     val externalSpeakerState = coordinator.externalSpeakerState
+    val apiUsage = coordinator.apiUsage
     val statusBannerMessage: StateFlow<String?> = coordinator.statusBannerMessage
 
     private val _selectedTab = MutableStateFlow(DashboardTab.TRANSCRIPTS)
@@ -53,6 +54,9 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
 
     private val _showSettingsSheet = MutableStateFlow(false)
     val showSettingsSheet: StateFlow<Boolean> = _showSettingsSheet.asStateFlow()
+
+    private val _showHelpSheet = MutableStateFlow(false)
+    val showHelpSheet: StateFlow<Boolean> = _showHelpSheet.asStateFlow()
 
     private val _keyVerificationState = MutableStateFlow<KeyVerificationResult?>(null)
     val keyVerificationState: StateFlow<KeyVerificationResult?> = _keyVerificationState.asStateFlow()
@@ -114,6 +118,17 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
     fun startCrowdSimulator() = coordinator.startCrowdSimulator()
 
     fun toggleExternalSpeakerTest() = coordinator.toggleExternalSpeakerTest()
+
+    fun toggleCloudAiEnabled(enable: Boolean) {
+        val ok = coordinator.toggleCloudAiEnabled(enable)
+        if (!ok && enable) {
+            _showSettingsSheet.value = true
+        }
+    }
+
+    fun clearApiQuotaLocks() = coordinator.clearApiQuotaLocks()
+
+    fun resetApiUsageCounters() = coordinator.resetApiUsageCounters()
 
     fun triggerPostHocSongLookupAndReClean() = coordinator.triggerPostHocSongLookupAndReClean()
 
@@ -196,6 +211,14 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeSettings() {
         _showSettingsSheet.value = false
+    }
+
+    fun openHelpGuide() {
+        _showHelpSheet.value = true
+    }
+
+    fun closeHelpGuide() {
+        _showHelpSheet.value = false
     }
 
     fun updateSettings(updated: AppSettings) {

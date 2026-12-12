@@ -27,7 +27,12 @@ class SecurePreferences(private val context: Context) {
 
         return AppSettings(
             geminiApiKey = decryptedKey,
+            cloudAiEnabled = prefs.getBoolean(KEY_CLOUD_AI_ENABLED, false),
             geminiModel = prefs.getString(KEY_MODEL, "auto") ?: "auto",
+            apiMaxRpm = prefs.getInt(KEY_API_MAX_RPM, 10).coerceIn(0, 120),
+            apiDailyRequestLimit = prefs.getInt(KEY_API_DAILY_LIMIT, 250).coerceIn(0, 50_000),
+            apiDailyBudgetUsd = prefs.getFloat(KEY_API_DAILY_BUDGET, 1.00f).coerceIn(0f, 100f),
+            apiAutoFallbackOnQuota = prefs.getBoolean(KEY_API_AUTO_FALLBACK, true),
             batchIntervalSec = prefs.getInt(KEY_BATCH_INTERVAL_SEC, 6).coerceIn(4, 10),
             minConfidenceFilter = prefs.getFloat(KEY_MIN_CONFIDENCE, 0.0f).coerceIn(0f, 0.85f),
             calmMode = prefs.getBoolean(KEY_CALM_MODE, true),
@@ -55,7 +60,12 @@ class SecurePreferences(private val context: Context) {
         }
         prefs.edit()
             .putString(KEY_API_CIPHERTEXT, encrypted)
+            .putBoolean(KEY_CLOUD_AI_ENABLED, settings.cloudAiEnabled)
             .putString(KEY_MODEL, settings.geminiModel)
+            .putInt(KEY_API_MAX_RPM, settings.apiMaxRpm.coerceIn(0, 120))
+            .putInt(KEY_API_DAILY_LIMIT, settings.apiDailyRequestLimit.coerceIn(0, 50_000))
+            .putFloat(KEY_API_DAILY_BUDGET, settings.apiDailyBudgetUsd.coerceIn(0f, 100f))
+            .putBoolean(KEY_API_AUTO_FALLBACK, settings.apiAutoFallbackOnQuota)
             .putInt(KEY_BATCH_INTERVAL_SEC, settings.batchIntervalSec.coerceIn(4, 10))
             .putFloat(KEY_MIN_CONFIDENCE, settings.minConfidenceFilter.coerceIn(0f, 0.85f))
             .putBoolean(KEY_CALM_MODE, settings.calmMode)
@@ -156,7 +166,12 @@ class SecurePreferences(private val context: Context) {
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
 
         private const val KEY_API_CIPHERTEXT = "api_key_enc"
+        private const val KEY_CLOUD_AI_ENABLED = "cloud_ai_enabled"
         private const val KEY_MODEL = "gemini_model"
+        private const val KEY_API_MAX_RPM = "api_max_rpm"
+        private const val KEY_API_DAILY_LIMIT = "api_daily_limit"
+        private const val KEY_API_DAILY_BUDGET = "api_daily_budget_usd"
+        private const val KEY_API_AUTO_FALLBACK = "api_auto_fallback_quota"
         private const val KEY_BATCH_INTERVAL_SEC = "batch_interval_sec"
         private const val KEY_MIN_CONFIDENCE = "min_confidence"
         private const val KEY_CALM_MODE = "calm_mode"

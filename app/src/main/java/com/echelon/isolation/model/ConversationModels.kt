@@ -142,7 +142,12 @@ data class ForegroundLiveState(
 
 data class AppSettings(
     val geminiApiKey: String = "",
+    val cloudAiEnabled: Boolean = false,
     val geminiModel: String = "auto",
+    val apiMaxRpm: Int = 10,
+    val apiDailyRequestLimit: Int = 250,
+    val apiDailyBudgetUsd: Float = 1.00f,
+    val apiAutoFallbackOnQuota: Boolean = true,
     val batchIntervalSec: Int = 6,
     val minConfidenceFilter: Float = 0.0f,
     val calmMode: Boolean = true,
@@ -159,7 +164,86 @@ data class AppSettings(
     val enableTranslation: Boolean = true,
     val targetLanguageCode: String = "en",
     val showOriginalWithTranslation: Boolean = true
-)
+) {
+    val isCloudApiActive: Boolean
+        get() = cloudAiEnabled && geminiApiKey.isNotBlank()
+}
+
+enum class QuotaState(val label: String) {
+    OK("Within Quota"),
+    APPROACHING("Near Quota"),
+    THROTTLED_RPM("RPM Limit"),
+    COOLDOWN_429("429 Cooldown"),
+    DAILY_CAP_REACHED("Daily Cap"),
+    BUDGET_CAP_REACHED("Budget Cap"),
+    BILLING_EXHAUSTED("Billing Quota Hit")
+}
+
+data class ApiUsageSnapshot(
+    val sessionRequests: Int = 0,
+    val sessionSuccesses: Int = 0,
+    val sessionRateLimited: Int = 0,
+    val sessionErrors: Int = 0,
+    val requestsLastMinute: Int = 0,
+    val sessionInputTokens: Long = 0L,
+    val sessionOutputTokens: Long = 0L,
+    val sessionEstimatedCostUsd: Double = 0.0,
+    val todayRequests: Int = 0,
+    val todayTotalTokens: Long = 0L,
+    val todayEstimatedCostUsd: Double = 0.0,
+    val lastModelUsed: String = "",
+    val lastCallPurpose: String = "",
+    val lastStatusText: String = "Idle",
+    val lastCallTimestampMs: Long = 0L,
+    val cooldownUntilMs: Long = 0L,
+    val cooldownRemainingSec: Int = 0,
+    val consecutive429Count: Int = 0,
+    val isBillingQuotaExhausted: Boolean = false,
+    val billingQuotaMessage: String = "",
+    val isServerDailyQuotaExhausted: Boolean = false
+) {
+    val sessionTotalTokens: Long
+        get() = sessionInputTokens + sessionOutputTokens
+
+    fun evaluateQuota(settings: AppSettings): Pair<QuotaState, String> {
+        if (isBillingQuotaExhausted) {
+            val detail = billingQuotaMessage.ifBlank {
+                "API key billing/quota exhausted — switched to on-device mode"
+            }
+            return QuotaState.BILLING_EXHAUSTED to detail
+        }
+        if (isServerDailyQuotaExhausted) {
+            return QuotaState.DAILY_CAP_REACHED to
+                "API daily quota exhausted (resets midnight PT) — on-device fallback"
+        }
+        if (cooldownRemainingSec > 0) {
+            return QuotaState.COOLDOWN_429 to "HTTP 429 cooldown (${cooldownRemainingSec}s) — on-device fallback"
+        }
+        if (settings.apiDailyRequestLimit > 0 && todayRequests >= settings.apiDailyRequestLimit) {
+            return QuotaState.DAILY_CAP_REACHED to
+                "Daily call cap reached ($todayRequests/${settings.apiDailyRequestLimit}) — on-device fallback"
+        }
+        if (settings.apiDailyBudgetUsd > 0f && todayEstimatedCostUsd >= settings.apiDailyBudgetUsd.toDouble()) {
+            return QuotaState.BUDGET_CAP_REACHED to
+                "Daily spend cap reached (\$${String.format(java.util.Locale.US, "%.2f", settings.apiDailyBudgetUsd)})"
+        }
+        if (settings.apiMaxRpm > 0 && requestsLastMinute >= settings.apiMaxRpm) {
+            return QuotaState.THROTTLED_RPM to
+                "RPM cap ($requestsLastMinute/${settings.apiMaxRpm}/min) — pacing on-device"
+        }
+        val rpdRatio = if (settings.apiDailyRequestLimit > 0) {
+            todayRequests.toFloat() / settings.apiDailyRequestLimit.toFloat()
+        } else 0f
+        val budgetRatio = if (settings.apiDailyBudgetUsd > 0f) {
+            (todayEstimatedCostUsd / settings.apiDailyBudgetUsd.toDouble()).toFloat()
+        } else 0f
+        if (rpdRatio >= 0.80f || budgetRatio >= 0.80f) {
+            val pct = (maxOf(rpdRatio, budgetRatio) * 100f).toInt().coerceIn(80, 99)
+            return QuotaState.APPROACHING to "$pct% of daily quota used"
+        }
+        return QuotaState.OK to "Within quota"
+    }
+}
 
 enum class ThreadFilterMode(val label: String) {
     ALL("All"),
