@@ -48,6 +48,8 @@ import com.echelon.isolation.ui.theme.confidenceColor
 @Composable
 fun ConversationLaneCard(
     thread: ConversationThread,
+    targetLanguageCode: String,
+    showOriginalWithTranslation: Boolean,
     playingUtteranceId: String?,
     calmMode: Boolean,
     onPromoteToForeground: () -> Unit,
@@ -199,10 +201,26 @@ fun ConversationLaneCard(
                             verticalAlignment = Alignment.Top
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                ConfidenceTextRenderer(
-                                    spans = utterance.spans,
-                                    fallbackText = utterance.text
-                                )
+                                if (!utterance.translatedText.isNullOrBlank()) {
+                                    Text(
+                                        text = "${(utterance.detectedLanguage ?: "AUTO").uppercase()} → ${targetLanguageCode.uppercase()}: ${utterance.translatedText}",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = AccentTeal,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    if (showOriginalWithTranslation) {
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        ConfidenceTextRenderer(
+                                            spans = utterance.spans,
+                                            fallbackText = utterance.text
+                                        )
+                                    }
+                                } else {
+                                    ConfidenceTextRenderer(
+                                        spans = utterance.spans,
+                                        fallbackText = utterance.text
+                                    )
+                                }
                                 Spacer(modifier = Modifier.height(5.dp))
                                 Row(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),

@@ -28,6 +28,7 @@ import java.util.concurrent.TimeUnit
 @Serializable
 data class GeminiBatchResponse(
     val ambientSummary: String = "",
+    val backgroundSong: GeminiSongLookupDto? = null,
     val utterances: List<GeminiUtteranceDto> = emptyList()
 )
 
@@ -39,6 +40,8 @@ data class GeminiUtteranceDto(
     val startOffsetMs: Long = 0L,
     val endOffsetMs: Long = 0L,
     val transcript: String = "",
+    val detectedLanguage: String = "",
+    val translatedText: String = "",
     val overallConfidence: Float = 0.5f,
     val acousticClarity: Float = 0.6f,
     val overlapSeverity: String = "MODERATE",
@@ -141,7 +144,10 @@ class GeminiOverlapDecoder(
         activeSpeakers: List<SpeakerProfileSnapshot>,
         clusters: List<SeparatedSpeakerCluster>,
         nanoDraftHints: Map<String, String>,
-        recentForegroundText: String
+        recentForegroundText: String,
+        enableTranslation: Boolean = true,
+        targetLanguageCode: String = "en",
+        enableSongLookup: Boolean = true
     ): GeminiDecodeResult = withContext(Dispatchers.IO) {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isBlank()) {
@@ -154,9 +160,17 @@ class GeminiOverlapDecoder(
             activeSpeakers = activeSpeakers,
             clusters = clusters,
             nanoDraftHints = nanoDraftHints,
-            recentForegroundText = recentForegroundText
+            recentForegroundText = recentForegroundText,
+            enableTranslation = enableTranslation,
+            targetLanguageCode = targetLanguageCode,
+            enableSongLookup = enableSongLookup
         )
-        val requestJson = buildGenerateContentPayload(audioBase64, contextPrompt)
+        val requestJson = buildGenerateContentPayload(
+            audioBase64 = audioBase64,
+            textPrompt = contextPrompt,
+            enableTranslation = enableTranslation,
+            targetLanguageCode = targetLanguageCode
+        )
         val mediaType = "application/json; charset=utf-8".toMediaType()
 
         var lastError = "Unable to decode audio batch"
@@ -237,10 +251,16 @@ class GeminiOverlapDecoder(
         activeSpeakers: List<SpeakerProfileSnapshot>,
         clusters: List<SeparatedSpeakerCluster>,
         nanoDraftHints: Map<String, String>,
-        recentForegroundText: String
+        recentForegroundText: String,
+        enableTranslation: Boolean,
+        targetLanguageCode: String,
+        enableSongLookup: Boolean
     ): String {
         val payload = buildJsonObject {
             put("recentForegroundContext", recentForegroundText.takeLast(240))
+            put("translationEnabled", enableTranslation)
+            put("targetLanguageCode", targetLanguageCode)
+            put("identifyBackgroundSong", enableSongLookup)
             put("trackedSpeakers", buildJsonArray {
                 activeSpeakers.forEach { spk ->
                     add(buildJsonObject {
@@ -270,11 +290,23 @@ class GeminiOverlapDecoder(
                 }
             })
         }
-        return "Analyze this single-microphone crowded-room WAV clip (including overlapping speakers) " +
-            "and separate every distinct conversation thread using these acoustic priors:\n$payload"
+        return "Analyze this single-microphone crowded-room WAV clip (including overlapping speakers and any background venue music), " +
+            "separate every distinct conversation thread, identify any background song if audible, and translate non-$targetLanguageCode speech:\n$payload"
     }
 
-    private fun buildGenerateContentPayload(audioBase64: String, textPrompt: String): String {
+    private fun buildGenerateContentPayload(
+        audioBase64: String,
+        textPrompt: String,
+        enableTranslation: Boolean,
+        targetLanguageCode: String
+    ): String {
+        val targetLangName = PixelTranslationEngine.languageDisplayName(targetLanguageCode)
+        val translationRule = if (enableTranslation) {
+            "6. Set `detectedLanguage` to the ISO 639-1 code (e.g. `en`, `es`, `fr`, `ja`, `zh`). Whenever `detectedLanguage` differs from `$targetLanguageCode` ($targetLangName), populate `translatedText` with a natural $targetLangName translation; otherwise leave `translatedText` empty."
+        } else {
+            "6. Set `detectedLanguage` to the ISO 639-1 code and leave `translatedText` empty."
+        }
+
         val root = buildJsonObject {
             put("systemInstruction", buildJsonObject {
                 put("parts", buildJsonArray {
@@ -282,14 +314,16 @@ class GeminiOverlapDecoder(
                         put(
                             "text",
                             """
-                            You are an expert computational auditory scene analyzer and overlapping multi-speaker speech decoder.
+                            You are an expert computational auditory scene analyzer, multi-speaker overlap decoder, multilingual translator, and venue music recognizer.
                             The input is a single-microphone audio clip recorded in a crowded environment with simultaneous conversations.
                             Tasks:
                             1. Separate all audible simultaneous speakers and group them by conversation thread (`FOREGROUND` for the closest/primary speaker, `BACKGROUND` for every distinct surrounding conversation).
                             2. Reuse existing `speakerId` values from `trackedSpeakers` whenever pitch, timbre, and topic match; otherwise create `SPK_1`, `SPK_2`, etc.
                             3. Provide a concise `speakerDescriptor` (2-4 words, e.g., "Booth Left • Travel" or "Counter • Coffee Order").
-                            4. Transcribe each speaker's utterances in the clip. Do NOT repeat words already present at the end of `previousTailTranscript` across the 1.2s overlap boundary.
-                            5. Honestly calibrate `overallConfidence` (0.0-1.0) and `acousticClarity` (0.0-1.0). Break each utterance into word/phrase `spans` where `isAiDecoded = true` marks words you contextually inferred or reconstructed through heavy overlap rather than heard cleanly, and give those spans appropriately lower confidence.
+                            4. Transcribe each speaker's utterances in their spoken language. Do NOT repeat words already present at the end of `previousTailTranscript` across the overlap boundary.
+                            5. Honestly calibrate `overallConfidence` (0.0-1.0) and `acousticClarity` (0.0-1.0). Break each utterance into word/phrase `spans` where `isAiDecoded = true` marks words you contextually inferred or reconstructed through heavy overlap rather than heard cleanly.
+                            $translationRule
+                            7. If a recognizable background song/music track is audible, populate `backgroundSong` (`songDetected=true`, `title`, `artist`, `confidence`, `estimatedPositionSec`); otherwise set `songDetected=false`.
                             """.trimIndent()
                         )
                     })
@@ -324,6 +358,16 @@ class GeminiOverlapDecoder(
         put("type", "OBJECT")
         put("properties", buildJsonObject {
             put("ambientSummary", buildJsonObject { put("type", "STRING") })
+            put("backgroundSong", buildJsonObject {
+                put("type", "OBJECT")
+                put("properties", buildJsonObject {
+                    put("songDetected", buildJsonObject { put("type", "BOOLEAN") })
+                    put("title", buildJsonObject { put("type", "STRING") })
+                    put("artist", buildJsonObject { put("type", "STRING") })
+                    put("confidence", buildJsonObject { put("type", "NUMBER") })
+                    put("estimatedPositionSec", buildJsonObject { put("type", "NUMBER") })
+                })
+            })
             put("utterances", buildJsonObject {
                 put("type", "ARRAY")
                 put("items", buildJsonObject {
@@ -338,6 +382,8 @@ class GeminiOverlapDecoder(
                         put("startOffsetMs", buildJsonObject { put("type", "INTEGER") })
                         put("endOffsetMs", buildJsonObject { put("type", "INTEGER") })
                         put("transcript", buildJsonObject { put("type", "STRING") })
+                        put("detectedLanguage", buildJsonObject { put("type", "STRING") })
+                        put("translatedText", buildJsonObject { put("type", "STRING") })
                         put("overallConfidence", buildJsonObject { put("type", "NUMBER") })
                         put("acousticClarity", buildJsonObject { put("type", "NUMBER") })
                         put("overlapSeverity", buildJsonObject {

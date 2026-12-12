@@ -51,7 +51,10 @@ data class DecodedUtterance(
     val overlapSeverity: OverlapSeverity,
     val snrDb: Float,
     val isolatedWavPath: String?,
-    val decoderSource: DecoderSource
+    val decoderSource: DecoderSource,
+    val detectedLanguage: String? = null,
+    val translatedText: String? = null,
+    val inverseWaveCleanedDb: Float = 0f
 )
 
 data class ConversationThread(
@@ -143,7 +146,15 @@ data class AppSettings(
     val superActuaTrueBlack: Boolean = true,
     val preferUnprocessedAudio: Boolean = true,
     val useGeminiNanoOnDevice: Boolean = true,
-    val micDirectionPreset: MicDirectionPreset = MicDirectionPreset.AWAY_FACING_CROWD
+    val micDirectionPreset: MicDirectionPreset = MicDirectionPreset.AWAY_FACING_CROWD,
+    val enableSongLookupAndCancel: Boolean = true,
+    val enableAncFallback: Boolean = true,
+    val enableVoicePeel: Boolean = true,
+    val simulateVenueMusic: Boolean = true,
+    val simulateUnmatchedSong: Boolean = false,
+    val enableTranslation: Boolean = true,
+    val targetLanguageCode: String = "en",
+    val showOriginalWithTranslation: Boolean = true
 )
 
 enum class ThreadFilterMode(val label: String) {
@@ -156,6 +167,36 @@ enum class DashboardTab(val label: String) {
     LANES("Conversation Lanes"),
     TRANSCRIPTS("All Transcriptions")
 }
+
+enum class InverseWaveMode(val label: String) {
+    OFF("Off"),
+    MATCHED_SONG_REFERENCE("Post-Hoc Song Inverse Wave"),
+    ANC_BLIND_FALLBACK("ANC Blind Anti-Phase"),
+    VOICE_PEEL_ONLY("Voice Peel Active")
+}
+
+data class SongMatchInfo(
+    val title: String,
+    val artist: String,
+    val album: String = "",
+    val previewUrl: String? = null,
+    val matchConfidence: Float = 0f,
+    val matchSource: String = "Catalog",
+    val isReferenceLoaded: Boolean = false,
+    val isPhaseLocked: Boolean = false,
+    val estimatedOffsetSec: Float = 0f
+)
+
+data class InverseCancellationState(
+    val activeMode: InverseWaveMode = InverseWaveMode.OFF,
+    val songMatch: SongMatchInfo? = null,
+    val musicCancellationDb: Float = 0f,
+    val ancSuppressionDb: Float = 0f,
+    val voicePeelDb: Float = 0f,
+    val postHocReCleanCount: Int = 0,
+    val isLookingUpSong: Boolean = false,
+    val statusDetail: String = "Ready — post-hoc song inverse wave + ANC fallback"
+)
 
 data class TranscriptLogEntry(
     val utterance: DecodedUtterance,

@@ -28,12 +28,15 @@ data class OfflineDecodedCluster(
     val isolatedWavPath: String?,
     val startOffsetMs: Long,
     val endOffsetMs: Long,
-    val decoderSource: DecoderSource
+    val decoderSource: DecoderSource,
+    val detectedLanguage: String? = null,
+    val translatedText: String? = null
 )
 
 class OfflineBatchDecoder(
     private val nanoSpeechEngine: GeminiNanoSpeechEngine,
     private val platformPcmTranscriber: PlatformPcmSpeechTranscriber,
+    private val translationEngine: PixelTranslationEngine,
     private val simulator: CrowdedRoomSimulator
 ) {
     suspend fun decodeOfflineBatch(
@@ -41,10 +44,19 @@ class OfflineBatchDecoder(
         normalizedStemsByCluster: Map<String, ShortArray>,
         stemFilesByCluster: Map<String, File>,
         isSimulationMode: Boolean,
-        useGeminiNano: Boolean
+        useGeminiNano: Boolean,
+        enableTranslation: Boolean,
+        targetLanguageCode: String,
+        apiKey: String,
+        preferredModel: String
     ): List<OfflineDecodedCluster> {
         if (isSimulationMode) {
-            return decodeSimulatedBatch(separation, stemFilesByCluster)
+            return decodeSimulatedBatch(
+                separation = separation,
+                stemFilesByCluster = stemFilesByCluster,
+                enableTranslation = enableTranslation,
+                targetLanguageCode = targetLanguageCode
+            )
         }
 
         val results = mutableListOf<OfflineDecodedCluster>()
@@ -64,6 +76,18 @@ class OfflineBatchDecoder(
                 val words = nanoText.split(Regex("\\s+")).filter { it.isNotBlank() }
                 val spanList = buildHeuristicConfidenceSpans(words, cluster)
                 val blendedConf = (cluster.acousticClarity * 0.45f + 0.45f).coerceIn(0.30f, 0.95f)
+                val tr = if (enableTranslation) {
+                    translationEngine.translateIfNeeded(
+                        text = nanoText,
+                        detectedLanguageHint = null,
+                        targetLanguageCode = targetLanguageCode,
+                        apiKey = apiKey,
+                        preferredModel = preferredModel
+                    )
+                } else {
+                    TranslationResult(PixelTranslationEngine.detectLanguageHeuristic(nanoText), null)
+                }
+
                 results.add(
                     OfflineDecodedCluster(
                         speakerKey = cluster.localClusterId,
@@ -82,19 +106,33 @@ class OfflineBatchDecoder(
                         isolatedWavPath = stemFile?.absolutePath,
                         startOffsetMs = cluster.startOffsetMs,
                         endOffsetMs = cluster.endOffsetMs,
-                        decoderSource = DecoderSource.GEMINI_NANO_TENSOR
+                        decoderSource = DecoderSource.GEMINI_NANO_TENSOR,
+                        detectedLanguage = tr.detectedLanguage,
+                        translatedText = tr.translatedText
                     )
                 )
                 continue
             }
 
-            // Tier 2: Android SpeechRecognizer EXTRA_AUDIO_SOURCE PCM pipe (On-device -> Google Speech Services)
+            // Tier 2: Android SpeechRecognizer EXTRA_AUDIO_SOURCE PCM pipe
             val platformResult = platformPcmTranscriber.transcribeStemPcm(normalizedPcm)
             if (platformResult != null && platformResult.text.isNotBlank()) {
                 val blendedConf = GeminiOverlapDecoder.calibrateConfidence(
                     geminiConfidence = platformResult.confidence,
                     clusterAcousticClarity = cluster.acousticClarity
                 )
+                val tr = if (enableTranslation) {
+                    translationEngine.translateIfNeeded(
+                        text = platformResult.text,
+                        detectedLanguageHint = null,
+                        targetLanguageCode = targetLanguageCode,
+                        apiKey = apiKey,
+                        preferredModel = preferredModel
+                    )
+                } else {
+                    TranslationResult(PixelTranslationEngine.detectLanguageHeuristic(platformResult.text), null)
+                }
+
                 results.add(
                     OfflineDecodedCluster(
                         speakerKey = cluster.localClusterId,
@@ -117,7 +155,9 @@ class OfflineBatchDecoder(
                         isolatedWavPath = stemFile?.absolutePath,
                         startOffsetMs = cluster.startOffsetMs,
                         endOffsetMs = cluster.endOffsetMs,
-                        decoderSource = DecoderSource.ON_DEVICE_LIVE
+                        decoderSource = DecoderSource.ON_DEVICE_LIVE,
+                        detectedLanguage = tr.detectedLanguage,
+                        translatedText = tr.translatedText
                     )
                 )
             }
@@ -127,7 +167,9 @@ class OfflineBatchDecoder(
 
     private fun decodeSimulatedBatch(
         separation: BatchSeparationResult,
-        stemFilesByCluster: Map<String, File>
+        stemFilesByCluster: Map<String, File>,
+        enableTranslation: Boolean,
+        targetLanguageCode: String
     ): List<OfflineDecodedCluster> {
         val simUtterances = simulator.nextSimulatedBackgroundBatch()
         val clusters = separation.clusters
@@ -152,6 +194,13 @@ class OfflineBatchDecoder(
             val avgSpanConf = sim.spans.map { it.confidence }.average().toFloat()
             val overallConf = GeminiOverlapDecoder.calibrateConfidence(avgSpanConf, clarity)
             val transcript = sim.spans.joinToString(" ") { it.text }
+            val translated = if (enableTranslation &&
+                !sim.detectedLanguage.equals(targetLanguageCode, ignoreCase = true)
+            ) {
+                sim.translatedTextEn
+            } else {
+                null
+            }
 
             OfflineDecodedCluster(
                 speakerKey = sim.speakerId,
@@ -170,7 +219,9 @@ class OfflineBatchDecoder(
                 isolatedWavPath = stemFile?.absolutePath,
                 startOffsetMs = matchedCluster?.startOffsetMs ?: (idx * 350L),
                 endOffsetMs = matchedCluster?.endOffsetMs ?: ((idx + 1) * 2600L),
-                decoderSource = DecoderSource.OFFLINE_DSP
+                decoderSource = DecoderSource.OFFLINE_DSP,
+                detectedLanguage = sim.detectedLanguage,
+                translatedText = translated
             )
         }
     }

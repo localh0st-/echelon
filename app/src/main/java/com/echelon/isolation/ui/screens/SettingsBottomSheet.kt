@@ -42,6 +42,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.echelon.isolation.ai.KeyVerificationResult
+import com.echelon.isolation.ai.PixelTranslationEngine
 import com.echelon.isolation.model.AppSettings
 import com.echelon.isolation.model.MicDirectionPreset
 import com.echelon.isolation.model.PixelHardwareProfile
@@ -203,6 +204,84 @@ fun SettingsBottomSheet(
             HorizontalDivider(color = HairlineBorder)
 
             Text(
+                text = "Song Lookup & Inverse Wave Isolation",
+                style = MaterialTheme.typography.titleMedium,
+                color = AccentTeal
+            )
+
+            SettingSwitchRow(
+                title = "Post-Hoc Song Lookup & Inverse Wave",
+                subtitle = "Identify venue music, fetch public reference preview, phase-align & cancel after the fact",
+                checked = settings.enableSongLookupAndCancel,
+                onCheckedChange = { onUpdateSettings(settings.copy(enableSongLookupAndCancel = it)) }
+            )
+
+            SettingSwitchRow(
+                title = "ANC Blind Cancellation on Failed Match",
+                subtitle = "Use delayed-reference NLMS anti-phase cancellation whenever song lookup has no match",
+                checked = settings.enableAncFallback,
+                onCheckedChange = { onUpdateSettings(settings.copy(enableAncFallback = it)) }
+            )
+
+            SettingSwitchRow(
+                title = "Time-Domain Foreground Voice Peel",
+                subtitle = "Subtract phase-matched foreground voice from the background batch buffer",
+                checked = settings.enableVoicePeel,
+                onCheckedChange = { onUpdateSettings(settings.copy(enableVoicePeel = it)) }
+            )
+
+            SettingSwitchRow(
+                title = "Include Venue Music in Crowd Simulator",
+                subtitle = "Adds a room-echoed café soundtrack to benchmark inverse-wave & ANC cancellation",
+                checked = settings.simulateVenueMusic,
+                onCheckedChange = { onUpdateSettings(settings.copy(simulateVenueMusic = it)) }
+            )
+
+            HorizontalDivider(color = HairlineBorder)
+
+            Text(
+                text = "Multilingual Translation",
+                style = MaterialTheme.typography.titleMedium,
+                color = AccentTeal
+            )
+
+            SettingSwitchRow(
+                title = "Auto-Translate Conversations",
+                subtitle = "Uses Gemini multimodal + Pixel Live Translate when other languages are detected",
+                checked = settings.enableTranslation,
+                onCheckedChange = { onUpdateSettings(settings.copy(enableTranslation = it)) }
+            )
+
+            if (settings.enableTranslation) {
+                Text(
+                    text = "Target Translation Language",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = TextSecondary
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PixelTranslationEngine.SUPPORTED_TARGET_LANGUAGES.forEach { (code, name) ->
+                        FilterChip(
+                            selected = settings.targetLanguageCode.equals(code, ignoreCase = true),
+                            onClick = { onUpdateSettings(settings.copy(targetLanguageCode = code)) },
+                            label = { Text(name) }
+                        )
+                    }
+                }
+
+                SettingSwitchRow(
+                    title = "Show Original Text Under Translation",
+                    subtitle = "Display both the translated text and the confidence-scored original words",
+                    checked = settings.showOriginalWithTranslation,
+                    onCheckedChange = { onUpdateSettings(settings.copy(showOriginalWithTranslation = it)) }
+                )
+            }
+
+            HorizontalDivider(color = HairlineBorder)
+
+            Text(
                 text = "Pixel 11 Pro Hardware Optimizations",
                 style = MaterialTheme.typography.titleMedium,
                 color = AccentTeal
@@ -249,7 +328,7 @@ fun SettingsBottomSheet(
 
             SettingSwitchRow(
                 title = "Sensory Calm Mode",
-                subtitle = "Auto-collapse threads below 45% confidence to prevent visual overload",
+                subtitle = "Quiet visual motion and highlight low-confidence overlap spans calmly",
                 checked = settings.calmMode,
                 onCheckedChange = { onUpdateSettings(settings.copy(calmMode = it)) }
             )

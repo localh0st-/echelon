@@ -8,14 +8,18 @@ import com.echelon.isolation.ai.GeminiNanoSpeechEngine
 import com.echelon.isolation.ai.GeminiOverlapDecoder
 import com.echelon.isolation.ai.KeyVerificationResult
 import com.echelon.isolation.ai.OfflineBatchDecoder
+import com.echelon.isolation.ai.PixelTranslationEngine
+import com.echelon.isolation.ai.SongLookupAndReferenceEngine
 import com.echelon.isolation.audio.CrowdedRoomSimulator
 import com.echelon.isolation.audio.IsolatedAudioPlayer
 import com.echelon.isolation.audio.PlatformPcmSpeechTranscriber
 import com.echelon.isolation.audio.RealtimeForegroundTranscriber
 import com.echelon.isolation.audio.SingleMicCaptureEngine
 import com.echelon.isolation.device.Pixel11ProOptimizer
+import com.echelon.isolation.dsp.AncFallbackCanceller
 import com.echelon.isolation.dsp.MonoMultiSpeakerSeparator
 import com.echelon.isolation.dsp.RealtimeForegroundIsolator
+import com.echelon.isolation.dsp.VoicePeelCanceller
 import com.echelon.isolation.dsp.WavEncoder
 import com.echelon.isolation.model.AppSettings
 import com.echelon.isolation.model.ConversationThread
@@ -23,6 +27,7 @@ import com.echelon.isolation.model.DecodedSpan
 import com.echelon.isolation.model.DecodedUtterance
 import com.echelon.isolation.model.DecoderSource
 import com.echelon.isolation.model.ForegroundLiveState
+import com.echelon.isolation.model.InverseCancellationState
 import com.echelon.isolation.model.MicDirectionPreset
 import com.echelon.isolation.model.OverlapSeverity
 import com.echelon.isolation.model.PixelHardwareProfile
@@ -58,14 +63,19 @@ class IsolationCoordinator(private val context: Context) {
     val nanoSpeechEngine = GeminiNanoSpeechEngine(context)
     private val platformPcmTranscriber = PlatformPcmSpeechTranscriber(context)
     private val geminiDecoder = GeminiOverlapDecoder()
+    private val songEngine = SongLookupAndReferenceEngine(context)
+    private val translationEngine = PixelTranslationEngine(context)
     private val simulator = CrowdedRoomSimulator()
     private val offlineDecoder = OfflineBatchDecoder(
         nanoSpeechEngine = nanoSpeechEngine,
         platformPcmTranscriber = platformPcmTranscriber,
+        translationEngine = translationEngine,
         simulator = simulator
     )
 
     private val foregroundIsolator = RealtimeForegroundIsolator()
+    private val liveAncCanceller = AncFallbackCanceller()
+    private val voicePeelCanceller = VoicePeelCanceller()
     private val multiSpeakerSeparator = MonoMultiSpeakerSeparator()
     private val speakerRegistry = SpeakerRegistry()
 
@@ -83,6 +93,9 @@ class IsolationCoordinator(private val context: Context) {
         geminiDecoder = geminiDecoder,
         offlineDecoder = offlineDecoder,
         nanoSpeechEngine = nanoSpeechEngine,
+        songEngine = songEngine,
+        translationEngine = translationEngine,
+        simulator = simulator,
         pixelOptimizer = pixelOptimizer
     )
 
@@ -110,6 +123,7 @@ class IsolationCoordinator(private val context: Context) {
     val effectiveIntervalSec: StateFlow<Int> = batchProcessor.effectiveIntervalSec
     val ambientSummary: StateFlow<String> = batchProcessor.ambientSummary
     val activeBatchEngineLabel: StateFlow<String> = batchProcessor.activeBatchEngineLabel
+    val inverseCancellationState: StateFlow<InverseCancellationState> = batchProcessor.inverseState
     val playingUtteranceId: StateFlow<String?> = audioPlayer.playingUtteranceId
 
     @Volatile
@@ -126,6 +140,9 @@ class IsolationCoordinator(private val context: Context) {
 
     @Volatile
     private var latestInstantConfidence: Float = 0.5f
+
+    @Volatile
+    private var latestVoicePeelDb: Float = 0f
 
     @Volatile
     private var lastTelemetryEmitMs: Long = 0L
@@ -154,6 +171,8 @@ class IsolationCoordinator(private val context: Context) {
     fun startLiveMicrophone() {
         stopCapture()
         foregroundIsolator.reset()
+        liveAncCanceller.reset()
+        voicePeelCanceller.reset()
         _captureMode.value = CaptureMode.LIVE_MICROPHONE
         _statusBannerMessage.value = null
 
@@ -212,6 +231,8 @@ class IsolationCoordinator(private val context: Context) {
     fun startCrowdSimulator() {
         stopCapture()
         foregroundIsolator.reset()
+        liveAncCanceller.reset()
+        voicePeelCanceller.reset()
         _captureMode.value = CaptureMode.CROWD_SIMULATOR
         _statusBannerMessage.value = null
 
@@ -225,6 +246,7 @@ class IsolationCoordinator(private val context: Context) {
 
         simulator.start(
             scope = scope,
+            includeVenueMusicProvider = { _settings.value.simulateVenueMusic },
             onHopGenerated = { hop -> onIncomingAudioHop(hop) },
             onSimulatedForegroundPhrase = { phrase, isFinal ->
                 if (isFinal) {
@@ -264,6 +286,32 @@ class IsolationCoordinator(private val context: Context) {
         )
     }
 
+    fun triggerPostHocSongLookupAndReClean() {
+        scope.launch {
+            val msg = batchProcessor.triggerPostHocSongLookupAndReClean(
+                scope = scope,
+                settings = _settings.value,
+                isSimulation = _captureMode.value == CaptureMode.CROWD_SIMULATOR,
+                recentForeground = _foregroundState.value.liveText,
+                onBackgroundUtteranceAdded = { label, topic, colorIdx, utterance ->
+                    appendTranscriptHistoryEntry(
+                        TranscriptLogEntry(
+                            utterance = utterance,
+                            speakerLabel = label,
+                            topicHint = topic,
+                            colorIndex = colorIdx,
+                            isForeground = false
+                        )
+                    )
+                },
+                onCloudForegroundDecoded = { cloudFgUtterance ->
+                    ingestCloudForegroundUtterance(cloudFgUtterance)
+                }
+            )
+            _statusBannerMessage.value = msg
+        }
+    }
+
     fun importAndTranscribeWavUri(uri: Uri) {
         stopCapture()
         _captureMode.value = CaptureMode.IMPORTING_FILE
@@ -283,6 +331,7 @@ class IsolationCoordinator(private val context: Context) {
                 }
 
                 batchProcessor.processImportedAudioPcm(
+                    scope = scope,
                     fullPcm = pcm,
                     settings = _settings.value,
                     onBackgroundUtteranceAdded = { label, topic, colorIdx, utterance ->
@@ -300,7 +349,7 @@ class IsolationCoordinator(private val context: Context) {
                         ingestCloudForegroundUtterance(cloudFgUtterance)
                     }
                 )
-                _statusBannerMessage.value = "Audio file separated & transcribed."
+                _statusBannerMessage.value = "Audio file cleaned, separated & transcribed."
             } catch (t: Throwable) {
                 _statusBannerMessage.value = "Audio import failed: ${t.message ?: "invalid format"}"
             } finally {
@@ -312,31 +361,51 @@ class IsolationCoordinator(private val context: Context) {
     }
 
     private fun onIncomingAudioHop(hop: ShortArray) {
-        val isolated = foregroundIsolator.processHop(hop)
+        val currentSettings = _settings.value
+
+        // Real-time ANC blind anti-phase pre-cleaning on foreground path when enabled
+        val fgInputHop = if (currentSettings.enableAncFallback) {
+            liveAncCanceller.processHop(hop, aggressiveness = 0.85f).cleanedPcm
+        } else {
+            hop
+        }
+
+        val isolated = foregroundIsolator.processHop(fgInputHop)
         latestSnrDb = isolated.estimatedSnrDb
         latestLevelDb = isolated.foregroundRmsDb
         latestPitchHz = isolated.dominantPitchHz
         latestOverlap = isolated.overlapDetected
         latestInstantConfidence = isolated.instantAcousticConfidence
 
+        // Time-domain inverse-wave Voice Peeling: subtract phase-matched foreground voice from raw mix
+        val bgForBatch = if (currentSettings.enableVoicePeel) {
+            val peel = voicePeelCanceller.peelForegroundFromMix(hop, isolated.foregroundPcm)
+            latestVoicePeelDb = peel.peelAttenuationDb
+            peel.peeledBackgroundPcm
+        } else {
+            latestVoicePeelDb = 0f
+            isolated.backgroundResidualPcm
+        }
+
         foregroundTranscriber.feedIsolatedForegroundPcm(isolated.foregroundPcm)
+        // Store raw un-altered hop + voice-peeled hop so post-hoc song lookup can align clean reference waveforms
         batchProcessor.appendAudioHop(
             rawMixHop = hop,
-            bgResidualHop = isolated.backgroundResidualPcm
+            bgResidualHop = bgForBatch
         )
 
-        if (_settings.value.liveHeadphoneSolo) {
+        if (currentSettings.liveHeadphoneSolo) {
             val played = audioPlayer.writeLiveForegroundIfHeadphonesConnected(isolated.foregroundPcm)
             if (!played) {
-                updateSettings(_settings.value.copy(liveHeadphoneSolo = false))
+                updateSettings(currentSettings.copy(liveHeadphoneSolo = false))
                 _statusBannerMessage.value = "Connect Bluetooth LE Audio or USB-C earbuds to solo live foreground audio."
             }
         }
 
-        // Throttle telemetry UI updates to ~10 Hz for Pixel 11 Pro LTPO efficiency
         val now = System.currentTimeMillis()
         if (now - lastTelemetryEmitMs >= 100L) {
             lastTelemetryEmitMs = now
+            batchProcessor.updateVoicePeelTelemetry(latestVoicePeelDb)
             _foregroundState.update { state ->
                 state.copy(
                     acousticSnrDb = isolated.estimatedSnrDb,
@@ -387,8 +456,11 @@ class IsolationCoordinator(private val context: Context) {
             else -> DecoderSource.ON_DEVICE_LIVE
         }
         val finalSpans = if (spans.isNotEmpty()) spans else listOf(DecodedSpan(clean, conf, isAiDecoded = false))
+        val detectedLang = PixelTranslationEngine.detectLanguageHeuristic(clean)
+        val utteranceId = UUID.randomUUID().toString()
+
         val utterance = DecodedUtterance(
-            id = UUID.randomUUID().toString(),
+            id = utteranceId,
             speakerId = "SPK_FG",
             role = StreamRole.FOREGROUND,
             timestampMs = System.currentTimeMillis(),
@@ -400,7 +472,8 @@ class IsolationCoordinator(private val context: Context) {
             overlapSeverity = if (latestOverlap) OverlapSeverity.LOW else OverlapSeverity.NONE,
             snrDb = latestSnrDb,
             isolatedWavPath = null,
-            decoderSource = source
+            decoderSource = source,
+            detectedLanguage = detectedLang
         )
         _foregroundState.update { state ->
             state.copy(
@@ -420,6 +493,44 @@ class IsolationCoordinator(private val context: Context) {
                 isForeground = true
             )
         )
+
+        // Translate foreground utterance asynchronously if spoken language != target language
+        val curSettings = _settings.value
+        if (curSettings.enableTranslation &&
+            !detectedLang.equals(curSettings.targetLanguageCode, ignoreCase = true)
+        ) {
+            scope.launch {
+                val tr = translationEngine.translateIfNeeded(
+                    text = clean,
+                    detectedLanguageHint = detectedLang,
+                    targetLanguageCode = curSettings.targetLanguageCode,
+                    apiKey = curSettings.geminiApiKey,
+                    preferredModel = curSettings.geminiModel
+                )
+                val translated = tr.translatedText ?: return@launch
+                _foregroundState.update { state ->
+                    state.copy(
+                        finalizedLines = state.finalizedLines.map { line ->
+                            if (line.id == utteranceId) {
+                                line.copy(detectedLanguage = tr.detectedLanguage, translatedText = translated)
+                            } else line
+                        }
+                    )
+                }
+                _transcriptHistory.update { list ->
+                    list.map { item ->
+                        if (item.utterance.id == utteranceId) {
+                            item.copy(
+                                utterance = item.utterance.copy(
+                                    detectedLanguage = tr.detectedLanguage,
+                                    translatedText = translated
+                                )
+                            )
+                        } else item
+                    }
+                }
+            }
+        }
     }
 
     private fun ingestCloudForegroundUtterance(cloudUtterance: DecodedUtterance) {
@@ -475,7 +586,11 @@ class IsolationCoordinator(private val context: Context) {
             for (item in entries) {
                 val time = fmt.format(java.util.Date(item.utterance.timestampMs))
                 val conf = (item.utterance.overallConfidence * 100).toInt()
-                appendLine("[$time] ${item.speakerLabel} ($conf% conf): ${item.utterance.text}")
+                val langTag = item.utterance.detectedLanguage?.uppercase()?.let { " [$it]" }.orEmpty()
+                appendLine("[$time] ${item.speakerLabel}$langTag ($conf% conf): ${item.utterance.text}")
+                if (!item.utterance.translatedText.isNullOrBlank()) {
+                    appendLine("   ↳ Translation (${_settings.value.targetLanguageCode.uppercase()}): ${item.utterance.translatedText}")
+                }
             }
         }
     }

@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -27,15 +28,18 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.echelon.isolation.model.DecoderSource
 import com.echelon.isolation.model.OverlapSeverity
 import com.echelon.isolation.model.TranscriptLogEntry
 import com.echelon.isolation.ui.theme.AccentTeal
+import com.echelon.isolation.ui.theme.ConfHighEmerald
 import com.echelon.isolation.ui.theme.HairlineBorder
 import com.echelon.isolation.ui.theme.LanePalette
 import com.echelon.isolation.ui.theme.TextMuted
+import com.echelon.isolation.ui.theme.TextPrimary
 import com.echelon.isolation.ui.theme.TextSecondary
 import com.echelon.isolation.ui.theme.confidenceColor
 import java.text.SimpleDateFormat
@@ -45,6 +49,8 @@ import java.util.Locale
 @Composable
 fun TranscriptFeedCard(
     entry: TranscriptLogEntry,
+    targetLanguageCode: String,
+    showOriginalWithTranslation: Boolean,
     isPlaying: Boolean,
     onPlayClip: () -> Unit,
     onOpenBreakdown: () -> Unit,
@@ -63,6 +69,7 @@ fun TranscriptFeedCard(
     val timeStr = remember(utterance.timestampMs) {
         SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(utterance.timestampMs))
     }
+    val hasTranslation = !utterance.translatedText.isNullOrBlank()
     val shape = RoundedCornerShape(16.dp)
 
     Surface(
@@ -82,7 +89,7 @@ fun TranscriptFeedCard(
             Box(
                 modifier = Modifier
                     .width(4.dp)
-                    .height(42.dp)
+                    .height(46.dp)
                     .clip(RoundedCornerShape(999.dp))
                     .background(accent)
             )
@@ -131,10 +138,44 @@ fun TranscriptFeedCard(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                ConfidenceTextRenderer(
-                    spans = utterance.spans,
-                    fallbackText = utterance.text
-                )
+                if (hasTranslation) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Translate,
+                            contentDescription = null,
+                            tint = AccentTeal,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = "${(utterance.detectedLanguage ?: "AUTO").uppercase()} → ${targetLanguageCode.uppercase()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AccentTeal,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Text(
+                        text = utterance.translatedText.orEmpty(),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (showOriginalWithTranslation) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        ConfidenceTextRenderer(
+                            spans = utterance.spans,
+                            fallbackText = utterance.text
+                        )
+                    }
+                } else {
+                    ConfidenceTextRenderer(
+                        spans = utterance.spans,
+                        fallbackText = utterance.text
+                    )
+                }
 
                 Spacer(modifier = Modifier.height(6.dp))
 
@@ -142,7 +183,7 @@ fun TranscriptFeedCard(
                     DecoderSource.GEMINI_CLOUD_AI -> "Gemini Cloud AI"
                     DecoderSource.GEMINI_NANO_TENSOR -> "Gemini Nano v4"
                     DecoderSource.ON_DEVICE_LIVE -> "Speech Pipe ASR"
-                    DecoderSource.OFFLINE_DSP -> "Simulator / DSP"
+                    DecoderSource.OFFLINE_DSP -> "Venue Sim / DSP"
                 }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -153,18 +194,20 @@ fun TranscriptFeedCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
                     )
-                    if (utterance.overlapSeverity != OverlapSeverity.NONE) {
+                    if (utterance.inverseWaveCleanedDb > 0.5f) {
+                        Text(
+                            text = "• -${String.format("%.1f", utterance.inverseWaveCleanedDb)} dB cleaned",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = ConfHighEmerald,
+                            fontStyle = FontStyle.Normal
+                        )
+                    } else if (utterance.overlapSeverity != OverlapSeverity.NONE) {
                         Text(
                             text = "• Overlap: ${utterance.overlapSeverity.name.lowercase()}",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary
                         )
                     }
-                    Text(
-                        text = "• SNR ${utterance.snrDb.toInt()} dB",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextMuted
-                    )
                 }
             }
 

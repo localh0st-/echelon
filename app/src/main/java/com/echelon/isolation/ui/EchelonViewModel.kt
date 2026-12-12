@@ -36,6 +36,7 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
     val effectiveIntervalSec: StateFlow<Int> = coordinator.effectiveIntervalSec
     val ambientSummary: StateFlow<String> = coordinator.ambientSummary
     val activeBatchEngineLabel: StateFlow<String> = coordinator.activeBatchEngineLabel
+    val inverseCancellationState = coordinator.inverseCancellationState
     val playingUtteranceId: StateFlow<String?> = coordinator.playingUtteranceId
     val statusBannerMessage: StateFlow<String?> = coordinator.statusBannerMessage
 
@@ -100,7 +101,7 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
                 ThreadFilterMode.FOCUSED -> entry.isForeground || entry.utterance.overallConfidence >= 0.55f
             }
             passesMin && passesMode
-        }.asReversed() // Newest transcriptions right at the top for effortless reading
+        }.asReversed()
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     fun selectTab(tab: DashboardTab) {
@@ -110,6 +111,23 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
     fun startLiveMic() = coordinator.startLiveMicrophone()
 
     fun startCrowdSimulator() = coordinator.startCrowdSimulator()
+
+    fun triggerPostHocSongLookupAndReClean() = coordinator.triggerPostHocSongLookupAndReClean()
+
+    fun toggleAncFallback() {
+        val cur = settings.value
+        updateSettings(cur.copy(enableAncFallback = !cur.enableAncFallback))
+    }
+
+    fun toggleVoicePeel() {
+        val cur = settings.value
+        updateSettings(cur.copy(enableVoicePeel = !cur.enableVoicePeel))
+    }
+
+    fun toggleSimulatedUnmatchedSong() {
+        val cur = settings.value
+        updateSettings(cur.copy(simulateUnmatchedSong = !cur.simulateUnmatchedSong))
+    }
 
     fun importAudioFile(uri: Uri) {
         _selectedTab.value = DashboardTab.TRANSCRIPTS

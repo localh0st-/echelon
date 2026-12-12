@@ -5,6 +5,9 @@ import com.echelon.isolation.ai.GeminiDecodeResult
 import com.echelon.isolation.ai.GeminiNanoSpeechEngine
 import com.echelon.isolation.ai.GeminiOverlapDecoder
 import com.echelon.isolation.ai.OfflineBatchDecoder
+import com.echelon.isolation.ai.PixelTranslationEngine
+import com.echelon.isolation.ai.SongLookupAndReferenceEngine
+import com.echelon.isolation.audio.CrowdedRoomSimulator
 import com.echelon.isolation.device.Pixel11ProOptimizer
 import com.echelon.isolation.dsp.AudioGainNormalizer
 import com.echelon.isolation.dsp.MonoMultiSpeakerSeparator
@@ -15,6 +18,8 @@ import com.echelon.isolation.model.ConversationThread
 import com.echelon.isolation.model.DecodedSpan
 import com.echelon.isolation.model.DecodedUtterance
 import com.echelon.isolation.model.DecoderSource
+import com.echelon.isolation.model.InverseCancellationState
+import com.echelon.isolation.model.InverseWaveMode
 import com.echelon.isolation.model.OverlapSeverity
 import com.echelon.isolation.model.StreamRole
 import kotlinx.coroutines.CoroutineScope
@@ -24,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
@@ -37,15 +43,25 @@ class BackgroundBatchProcessor(
     private val geminiDecoder: GeminiOverlapDecoder,
     private val offlineDecoder: OfflineBatchDecoder,
     private val nanoSpeechEngine: GeminiNanoSpeechEngine,
+    private val songEngine: SongLookupAndReferenceEngine,
+    private val translationEngine: PixelTranslationEngine,
+    private val simulator: CrowdedRoomSimulator,
     private val pixelOptimizer: Pixel11ProOptimizer,
     private val sampleRate: Int = 16000
 ) {
-    private val ringCapacity = sampleRate * 16 // 16-second ring buffer
+    // 24-second circular buffer enabling after-the-fact (post-hoc) song alignment & inverse-wave re-cleaning
+    private val ringCapacity = sampleRate * 24
     private val rawRing = ShortArray(ringCapacity)
     private val bgRing = ShortArray(ringCapacity)
     private var writePos = 0
     private var totalWritten = 0L
     private val ringLock = Any()
+
+    @Volatile
+    private var lastRawBatchSnapshot: ShortArray? = null
+
+    @Volatile
+    private var lastBgBatchSnapshot: ShortArray? = null
 
     private val stemsDir = File(context.cacheDir, "stems").apply { mkdirs() }
 
@@ -61,13 +77,17 @@ class BackgroundBatchProcessor(
     private val _effectiveIntervalSec = MutableStateFlow(6)
     val effectiveIntervalSec: StateFlow<Int> = _effectiveIntervalSec.asStateFlow()
 
-    private val _ambientSummary = MutableStateFlow("Ready to isolate & transcribe conversations")
+    private val _ambientSummary = MutableStateFlow("Ready to isolate, cancel music & transcribe")
     val ambientSummary: StateFlow<String> = _ambientSummary.asStateFlow()
 
     private val _activeBatchEngineLabel = MutableStateFlow("Standby")
     val activeBatchEngineLabel: StateFlow<String> = _activeBatchEngineLabel.asStateFlow()
 
+    private val _inverseState = MutableStateFlow(InverseCancellationState())
+    val inverseState: StateFlow<InverseCancellationState> = _inverseState.asStateFlow()
+
     private var batchJob: Job? = null
+    private var lastSongLookupMs: Long = 0L
 
     fun appendAudioHop(rawMixHop: ShortArray, bgResidualHop: ShortArray) {
         synchronized(ringLock) {
@@ -77,6 +97,17 @@ class BackgroundBatchProcessor(
                 writePos = (writePos + 1) % ringCapacity
                 totalWritten++
             }
+        }
+    }
+
+    fun updateVoicePeelTelemetry(peelDb: Float) {
+        _inverseState.update { state ->
+            val mode = if (state.activeMode == InverseWaveMode.OFF && peelDb > 0.5f) {
+                InverseWaveMode.VOICE_PEEL_ONLY
+            } else {
+                state.activeMode
+            }
+            state.copy(activeMode = mode, voicePeelDb = peelDb)
         }
     }
 
@@ -93,6 +124,8 @@ class BackgroundBatchProcessor(
             writePos = 0
             totalWritten = 0L
         }
+        lastRawBatchSnapshot = null
+        lastBgBatchSnapshot = null
 
         batchJob = scope.launch(Dispatchers.Default) {
             var elapsedMs = 0L
@@ -124,12 +157,16 @@ class BackgroundBatchProcessor(
                     val windowSec = intervalSec + 1.2f
                     val (rawSnap, bgSnap) = snapshotWindow((windowSec * sampleRate).toInt())
                     if (rawSnap.size >= sampleRate) {
+                        lastRawBatchSnapshot = rawSnap
+                        lastBgBatchSnapshot = bgSnap
                         processSnapshot(
+                            scope = scope,
                             rawPcm = rawSnap,
                             bgPcm = bgSnap,
                             settings = settings,
                             isSimulation = isSimulationProvider(),
                             recentForeground = recentForegroundProvider(),
+                            isPostHocReClean = false,
                             onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
                             onCloudForegroundDecoded = onCloudForegroundDecoded
                         )
@@ -139,12 +176,98 @@ class BackgroundBatchProcessor(
         }
     }
 
+    /**
+     * Triggers an immediate on-demand song lookup on the buffered audio and retroactively
+     * applies post-hoc inverse-wave cancellation (or ANC fallback on failed match) to the
+     * buffered batch so speech underneath music is re-cleaned and re-transcribed.
+     */
+    suspend fun triggerPostHocSongLookupAndReClean(
+        scope: CoroutineScope,
+        settings: AppSettings,
+        isSimulation: Boolean,
+        recentForeground: String,
+        onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
+        onCloudForegroundDecoded: (DecodedUtterance) -> Unit
+    ): String {
+        val (snapRaw, snapBg) = snapshotWindow(sampleRate * 8).let { (r, b) ->
+            if (r.size >= sampleRate) r to b
+            else (lastRawBatchSnapshot ?: ShortArray(0)) to (lastBgBatchSnapshot ?: ShortArray(0))
+        }
+        if (snapRaw.size < sampleRate) {
+            return "Capture at least 1 second of audio first."
+        }
+
+        _inverseState.update {
+            it.copy(
+                isLookingUpSong = true,
+                statusDetail = "Identifying venue song for post-hoc inverse wave…"
+            )
+        }
+
+        if (isSimulation) {
+            if (settings.simulateVenueMusic && !settings.simulateUnmatchedSong) {
+                val simInfo = simulator.getSimulatedSongMatchInfo()
+                songEngine.registerReferencePcm(simInfo, simulator.getSimulatedVenueReferenceTrack())
+            } else {
+                songEngine.clearActiveSong()
+            }
+        } else if (settings.geminiApiKey.isNotBlank()) {
+            val probe = snapRaw.takeLast(minOf(snapRaw.size, sampleRate * 5)).toShortArray()
+            val found = songEngine.identifyAndFetchReference(
+                samplePcm = probe,
+                apiKey = settings.geminiApiKey,
+                preferredModel = settings.geminiModel,
+                sampleRate = sampleRate
+            )
+            if (found == null) {
+                songEngine.clearActiveSong()
+            }
+        } else {
+            songEngine.clearActiveSong()
+        }
+
+        lastSongLookupMs = System.currentTimeMillis()
+        processSnapshot(
+            scope = scope,
+            rawPcm = snapRaw,
+            bgPcm = if (snapBg.isNotEmpty()) snapBg else snapRaw,
+            settings = settings,
+            isSimulation = isSimulation,
+            recentForeground = recentForeground,
+            isPostHocReClean = true,
+            onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
+            onCloudForegroundDecoded = onCloudForegroundDecoded
+        )
+
+        val state = _inverseState.value
+        return when (state.activeMode) {
+            InverseWaveMode.MATCHED_SONG_REFERENCE ->
+                "Matched \"${state.songMatch?.title}\" • Post-hoc inverse wave cancelled -${
+                    String.format("%.1f", state.musicCancellationDb)
+                } dB"
+            InverseWaveMode.ANC_BLIND_FALLBACK ->
+                "No song match — ANC anti-phase fallback active (-${
+                    String.format("%.1f", state.ancSuppressionDb)
+                } dB)"
+            else -> state.statusDetail
+        }
+    }
+
     suspend fun processImportedAudioPcm(
+        scope: CoroutineScope,
         fullPcm: ShortArray,
         settings: AppSettings,
         onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
         onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
+        // Optional post-hoc song lookup on first 6s of imported recording before chunking
+        if (settings.enableSongLookupAndCancel && settings.geminiApiKey.isNotBlank() && fullPcm.size >= sampleRate * 2) {
+            _inverseState.update { it.copy(isLookingUpSong = true, statusDetail = "Scanning imported audio for background music…") }
+            val probe = fullPcm.copyOfRange(0, minOf(fullPcm.size, sampleRate * 6))
+            songEngine.identifyAndFetchReference(probe, settings.geminiApiKey, settings.geminiModel, sampleRate)
+            _inverseState.update { it.copy(isLookingUpSong = false) }
+        }
+
         val windowSamples = sampleRate * 6
         val overlapSamples = (sampleRate * 1.0f).toInt()
         val step = (windowSamples - overlapSamples).coerceAtLeast(sampleRate * 2)
@@ -156,13 +279,15 @@ class BackgroundBatchProcessor(
             val slice = fullPcm.copyOfRange(offset, end)
             if (slice.size >= sampleRate / 2) {
                 chunkIdx++
-                _ambientSummary.value = "Transcribing imported audio chunk $chunkIdx…"
+                _ambientSummary.value = "Post-hoc cleaning & transcribing chunk $chunkIdx…"
                 processSnapshot(
+                    scope = scope,
                     rawPcm = slice,
                     bgPcm = slice,
                     settings = settings,
                     isSimulation = false,
                     recentForeground = "",
+                    isPostHocReClean = false,
                     onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
                     onCloudForegroundDecoded = onCloudForegroundDecoded
                 )
@@ -173,7 +298,7 @@ class BackgroundBatchProcessor(
         _ambientSummary.value = "Finished transcribing imported audio (${_threads.value.size} speaker lane(s))"
     }
 
-    private fun snapshotWindow(requestedSamples: Int): Pair<ShortArray, ShortArray> {
+    fun snapshotWindow(requestedSamples: Int): Pair<ShortArray, ShortArray> {
         synchronized(ringLock) {
             val available = minOf(totalWritten.toInt(), ringCapacity)
             val count = minOf(requestedSamples, available)
@@ -192,15 +317,86 @@ class BackgroundBatchProcessor(
     }
 
     private suspend fun processSnapshot(
+        scope: CoroutineScope,
         rawPcm: ShortArray,
         bgPcm: ShortArray,
         settings: AppSettings,
         isSimulation: Boolean,
         recentForeground: String,
+        isPostHocReClean: Boolean,
         onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
         onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
-        val separation = separator.separateBatch(rawPcm, bgPcm)
+        // Auto-register simulated venue song reference (or clear it to test ANC fallback)
+        if (isSimulation && settings.enableSongLookupAndCancel) {
+            if (settings.simulateVenueMusic && !settings.simulateUnmatchedSong) {
+                if (songEngine.getActiveReferencePcm() == null) {
+                    songEngine.registerReferencePcm(
+                        simulator.getSimulatedSongMatchInfo(),
+                        simulator.getSimulatedVenueReferenceTrack()
+                    )
+                }
+            } else {
+                songEngine.clearActiveSong()
+            }
+        }
+
+        // Step 1: After-the-fact (Post-Hoc) Inverse-Wave Song Subtraction OR ANC-Style Blind Fallback
+        val cancellationOutcome = if (settings.enableSongLookupAndCancel || settings.enableAncFallback) {
+            songEngine.applyPostHocCancellation(
+                rawBatchPcm = rawPcm,
+                sampleRate = sampleRate,
+                enableSongReference = settings.enableSongLookupAndCancel,
+                enableAncFallback = settings.enableAncFallback
+            )
+        } else {
+            null
+        }
+
+        val cleanedRawPcm = cancellationOutcome?.cleanedPcm ?: rawPcm
+        val cleanedBgPcm = if (cancellationOutcome != null &&
+            cancellationOutcome.modeUsed != InverseWaveMode.OFF &&
+            !bgPcm.contentEquals(rawPcm)
+        ) {
+            songEngine.applyPostHocCancellation(
+                rawBatchPcm = bgPcm,
+                sampleRate = sampleRate,
+                enableSongReference = settings.enableSongLookupAndCancel,
+                enableAncFallback = settings.enableAncFallback
+            ).cleanedPcm
+        } else {
+            cleanedRawPcm
+        }
+
+        val cleanedDb = cancellationOutcome?.cancellationDb ?: 0f
+        if (cancellationOutcome != null) {
+            _inverseState.update { prev ->
+                prev.copy(
+                    activeMode = cancellationOutcome.modeUsed,
+                    songMatch = songEngine.getActiveSongInfo(),
+                    musicCancellationDb = if (cancellationOutcome.modeUsed == InverseWaveMode.MATCHED_SONG_REFERENCE) {
+                        cancellationOutcome.cancellationDb
+                    } else {
+                        0f
+                    },
+                    ancSuppressionDb = if (cancellationOutcome.modeUsed == InverseWaveMode.ANC_BLIND_FALLBACK) {
+                        cancellationOutcome.cancellationDb
+                    } else {
+                        0f
+                    },
+                    postHocReCleanCount = if (isPostHocReClean || cancellationOutcome.modeUsed == InverseWaveMode.MATCHED_SONG_REFERENCE) {
+                        prev.postHocReCleanCount + 1
+                    } else {
+                        prev.postHocReCleanCount
+                    },
+                    isLookingUpSong = false,
+                    statusDetail = cancellationOutcome.statusDetail
+                )
+            }
+        }
+
+        // Step 2: Single-Channel Multi-Speaker Separation on the music-cancelled audio
+        val separation = separator.separateBatch(cleanedRawPcm, cleanedBgPcm)
         val batchTimestamp = System.currentTimeMillis()
         val stemFiles = mutableMapOf<String, File>()
         val normalizedStems = mutableMapOf<String, ShortArray>()
@@ -228,7 +424,7 @@ class BackgroundBatchProcessor(
                 }
             }
 
-            val normalizedMix = AudioGainNormalizer.normalizeSpeechStem(rawPcm, targetPeak = 24000f, maxGain = 6.0f)
+            val normalizedMix = AudioGainNormalizer.normalizeSpeechStem(cleanedRawPcm, targetPeak = 24000f, maxGain = 6.0f)
             val batchWavBytes = WavEncoder.encodeToBytes(normalizedMix, sampleRate = sampleRate, channels = 1)
             val snapshots = speakerRegistry.getSnapshots()
             when (
@@ -239,7 +435,10 @@ class BackgroundBatchProcessor(
                     activeSpeakers = snapshots,
                     clusters = separation.clusters,
                     nanoDraftHints = nanoDrafts,
-                    recentForegroundText = recentForeground
+                    recentForegroundText = recentForeground,
+                    enableTranslation = settings.enableTranslation,
+                    targetLanguageCode = settings.targetLanguageCode,
+                    enableSongLookup = settings.enableSongLookupAndCancel
                 )
             ) {
                 is GeminiDecodeResult.Success -> {
@@ -247,12 +446,56 @@ class BackgroundBatchProcessor(
                     if (result.response.ambientSummary.isNotBlank()) {
                         _ambientSummary.value = result.response.ambientSummary
                     }
+
+                    // If Gemini identified a new background song, fetch its catalog preview & retroactively re-clean!
+                    val bgSong = result.response.backgroundSong
+                    if (settings.enableSongLookupAndCancel &&
+                        bgSong != null &&
+                        bgSong.songDetected &&
+                        bgSong.title.isNotBlank() &&
+                        bgSong.confidence >= 0.45f
+                    ) {
+                        val currentTitle = songEngine.getActiveSongInfo()?.title
+                        val now = System.currentTimeMillis()
+                        if (!bgSong.title.equals(currentTitle, ignoreCase = true) && now - lastSongLookupMs > 12_000L) {
+                            lastSongLookupMs = now
+                            scope.launch(Dispatchers.IO) {
+                                _inverseState.update {
+                                    it.copy(
+                                        isLookingUpSong = true,
+                                        statusDetail = "Matched \"${bgSong.title}\" — fetching reference for post-hoc inverse wave…"
+                                    )
+                                }
+                                val loaded = songEngine.resolveCatalogPreviewAndLoad(
+                                    title = bgSong.title,
+                                    artist = bgSong.artist,
+                                    matchConfidence = bgSong.confidence,
+                                    estimatedOffsetSec = bgSong.estimatedPositionSec,
+                                    matchSource = "Gemini + iTunes Catalog"
+                                )
+                                _inverseState.update {
+                                    it.copy(
+                                        songMatch = loaded,
+                                        isLookingUpSong = false,
+                                        statusDetail = if (loaded?.isReferenceLoaded == true) {
+                                            "Reference loaded for \"${loaded.title}\" — ready for post-hoc inverse wave"
+                                        } else {
+                                            "Identified \"${bgSong.title}\" (no catalog preview) — using ANC fallback"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     ingestGeminiUtterances(
                         utterances = result.response.utterances,
                         clusters = separation.clusters,
                         stemFiles = stemFiles,
                         batchTimestamp = batchTimestamp,
                         rawBatchPcm = normalizedMix,
+                        cleanedDb = cleanedDb,
+                        settings = settings,
                         onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
                         onCloudForegroundDecoded = onCloudForegroundDecoded
                     )
@@ -271,19 +514,26 @@ class BackgroundBatchProcessor(
             normalizedStemsByCluster = normalizedStems,
             stemFilesByCluster = stemFiles,
             isSimulationMode = isSimulation,
-            useGeminiNano = settings.useGeminiNanoOnDevice
+            useGeminiNano = settings.useGeminiNanoOnDevice,
+            enableTranslation = settings.enableTranslation,
+            targetLanguageCode = settings.targetLanguageCode,
+            apiKey = settings.geminiApiKey,
+            preferredModel = settings.geminiModel
         )
 
         _activeBatchEngineLabel.value = when {
-            isSimulation -> "Crowd Simulator + DSP"
+            isSimulation -> "Venue Simulator + Inverse Wave"
             settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value -> "Gemini Nano v4 Stem ASR"
             else -> "Pixel Pipe Stem ASR"
         }
 
         if (isSimulation) {
-            _ambientSummary.value = "Simulated café: ${offlineDecoded.size} transcribed lanes • Overlap ${
-                (separation.overallOverlapRatio * 100).toInt()
-            }%"
+            val musicNote = when (cancellationOutcome?.modeUsed) {
+                InverseWaveMode.MATCHED_SONG_REFERENCE -> "Music -${String.format("%.1f", cleanedDb)} dB"
+                InverseWaveMode.ANC_BLIND_FALLBACK -> "ANC -${String.format("%.1f", cleanedDb)} dB"
+                else -> "Overlap ${(separation.overallOverlapRatio * 100).toInt()}%"
+            }
+            _ambientSummary.value = "Simulated café: ${offlineDecoded.size} lanes • $musicNote"
         } else if (offlineDecoded.isNotEmpty()) {
             _ambientSummary.value = "${offlineDecoded.size} background voice(s) transcribed • Noise floor ${
                 separation.ambientNoiseFloorDb.toInt()
@@ -335,7 +585,10 @@ class BackgroundBatchProcessor(
                 overlapSeverity = item.overlapSeverity,
                 snrDb = item.snrDb,
                 isolatedWavPath = item.isolatedWavPath,
-                decoderSource = item.decoderSource
+                decoderSource = item.decoderSource,
+                detectedLanguage = item.detectedLanguage,
+                translatedText = item.translatedText,
+                inverseWaveCleanedDb = cleanedDb
             )
 
             speakerRegistry.recordUtterance(
@@ -360,12 +613,14 @@ class BackgroundBatchProcessor(
         _threads.value = speakerRegistry.getThreads()
     }
 
-    private fun ingestGeminiUtterances(
+    private suspend fun ingestGeminiUtterances(
         utterances: List<com.echelon.isolation.ai.GeminiUtteranceDto>,
         clusters: List<SeparatedSpeakerCluster>,
         stemFiles: Map<String, File>,
         batchTimestamp: Long,
         rawBatchPcm: ShortArray,
+        cleanedDb: Float,
+        settings: AppSettings,
         onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
         onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
@@ -379,6 +634,22 @@ class BackgroundBatchProcessor(
                 StreamRole.FOREGROUND
             } else {
                 StreamRole.BACKGROUND
+            }
+
+            val detectedLang = dto.detectedLanguage.trim().lowercase().takeIf { it.isNotBlank() }
+                ?: PixelTranslationEngine.detectLanguageHeuristic(cleanTranscript)
+
+            val translated = when {
+                !settings.enableTranslation -> null
+                detectedLang.equals(settings.targetLanguageCode, ignoreCase = true) -> null
+                dto.translatedText.isNotBlank() -> dto.translatedText.trim()
+                else -> translationEngine.translateIfNeeded(
+                    text = cleanTranscript,
+                    detectedLanguageHint = detectedLang,
+                    targetLanguageCode = settings.targetLanguageCode,
+                    apiKey = settings.geminiApiKey,
+                    preferredModel = settings.geminiModel
+                ).translatedText
             }
 
             val matchedCluster = findClosestClusterForUtterance(dto, clusters)
@@ -421,7 +692,10 @@ class BackgroundBatchProcessor(
                     overlapSeverity = severity,
                     snrDb = snrDb,
                     isolatedWavPath = wavPath,
-                    decoderSource = DecoderSource.GEMINI_CLOUD_AI
+                    decoderSource = DecoderSource.GEMINI_CLOUD_AI,
+                    detectedLanguage = detectedLang,
+                    translatedText = translated,
+                    inverseWaveCleanedDb = cleanedDb
                 )
                 onCloudForegroundDecoded(fgUtterance)
                 continue
@@ -464,7 +738,10 @@ class BackgroundBatchProcessor(
                 overlapSeverity = severity,
                 snrDb = snrDb,
                 isolatedWavPath = wavPath,
-                decoderSource = DecoderSource.GEMINI_CLOUD_AI
+                decoderSource = DecoderSource.GEMINI_CLOUD_AI,
+                detectedLanguage = detectedLang,
+                translatedText = translated,
+                inverseWaveCleanedDb = cleanedDb
             )
 
             speakerRegistry.recordUtterance(
@@ -512,7 +789,9 @@ class BackgroundBatchProcessor(
 
     fun clearAll() {
         speakerRegistry.clear()
+        songEngine.clearActiveSong()
         _threads.value = emptyList()
+        _inverseState.value = InverseCancellationState()
         _ambientSummary.value = "Cleared conversation transcriptions"
     }
 

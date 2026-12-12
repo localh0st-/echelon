@@ -71,6 +71,7 @@ import com.echelon.isolation.ui.components.ConfidenceBreakdownSheet
 import com.echelon.isolation.ui.components.ConversationLaneCard
 import com.echelon.isolation.ui.components.ForegroundLiveCard
 import com.echelon.isolation.ui.components.PixelHardwareStatusStrip
+import com.echelon.isolation.ui.components.SongAndInverseWaveCard
 import com.echelon.isolation.ui.components.TranscriptFeedCard
 import com.echelon.isolation.ui.theme.AccentTeal
 import com.echelon.isolation.ui.theme.CardSurfaceElevated
@@ -101,6 +102,7 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
     val effectiveIntervalSec by viewModel.effectiveIntervalSec.collectAsStateWithLifecycle()
     val ambientSummary by viewModel.ambientSummary.collectAsStateWithLifecycle()
     val activeBatchEngineLabel by viewModel.activeBatchEngineLabel.collectAsStateWithLifecycle()
+    val inverseState by viewModel.inverseCancellationState.collectAsStateWithLifecycle()
     val playingUtteranceId by viewModel.playingUtteranceId.collectAsStateWithLifecycle()
     val selectedBreakdown by viewModel.selectedUtteranceForSheet.collectAsStateWithLifecycle()
     val showSettings by viewModel.showSettingsSheet.collectAsStateWithLifecycle()
@@ -365,6 +367,18 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                 )
             }
 
+            item(key = "song_inverse_card") {
+                SongAndInverseWaveCard(
+                    state = inverseState,
+                    settings = settings,
+                    captureMode = captureMode,
+                    onIdentifyAndReClean = { viewModel.triggerPostHocSongLookupAndReClean() },
+                    onToggleAncFallback = { viewModel.toggleAncFallback() },
+                    onToggleVoicePeel = { viewModel.toggleVoicePeel() },
+                    onToggleSimulatedUnmatched = { viewModel.toggleSimulatedUnmatchedSong() }
+                )
+            }
+
             item(key = "batch_header") {
                 BatchCountdownHeader(
                     captureMode = captureMode,
@@ -391,6 +405,8 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                     ) { entry ->
                         TranscriptFeedCard(
                             entry = entry,
+                            targetLanguageCode = settings.targetLanguageCode,
+                            showOriginalWithTranslation = settings.showOriginalWithTranslation,
                             isPlaying = playingUtteranceId == entry.utterance.id,
                             onPlayClip = { viewModel.playStem(entry.utterance) },
                             onOpenBreakdown = { viewModel.openConfidenceBreakdownFromEntry(entry) }
@@ -409,6 +425,8 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                     ) { thread ->
                         ConversationLaneCard(
                             thread = thread,
+                            targetLanguageCode = settings.targetLanguageCode,
+                            showOriginalWithTranslation = settings.showOriginalWithTranslation,
                             playingUtteranceId = playingUtteranceId,
                             calmMode = settings.calmMode,
                             onPromoteToForeground = { viewModel.promoteThreadToForeground(thread.speakerId) },

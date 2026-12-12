@@ -35,7 +35,15 @@ class SecurePreferences(private val context: Context) {
             superActuaTrueBlack = prefs.getBoolean(KEY_TRUE_BLACK, true),
             preferUnprocessedAudio = prefs.getBoolean(KEY_UNPROCESSED_AUDIO, true),
             useGeminiNanoOnDevice = prefs.getBoolean(KEY_USE_GEMINI_NANO, true),
-            micDirectionPreset = preset
+            micDirectionPreset = preset,
+            enableSongLookupAndCancel = prefs.getBoolean(KEY_SONG_CANCEL, true),
+            enableAncFallback = prefs.getBoolean(KEY_ANC_FALLBACK, true),
+            enableVoicePeel = prefs.getBoolean(KEY_VOICE_PEEL, true),
+            simulateVenueMusic = prefs.getBoolean(KEY_SIM_MUSIC, true),
+            simulateUnmatchedSong = prefs.getBoolean(KEY_SIM_UNMATCHED, false),
+            enableTranslation = prefs.getBoolean(KEY_TRANSLATION, true),
+            targetLanguageCode = prefs.getString(KEY_TARGET_LANG, "en") ?: "en",
+            showOriginalWithTranslation = prefs.getBoolean(KEY_SHOW_ORIGINAL, true)
         )
     }
 
@@ -56,6 +64,14 @@ class SecurePreferences(private val context: Context) {
             .putBoolean(KEY_UNPROCESSED_AUDIO, settings.preferUnprocessedAudio)
             .putBoolean(KEY_USE_GEMINI_NANO, settings.useGeminiNanoOnDevice)
             .putString(KEY_MIC_DIRECTION, settings.micDirectionPreset.name)
+            .putBoolean(KEY_SONG_CANCEL, settings.enableSongLookupAndCancel)
+            .putBoolean(KEY_ANC_FALLBACK, settings.enableAncFallback)
+            .putBoolean(KEY_VOICE_PEEL, settings.enableVoicePeel)
+            .putBoolean(KEY_SIM_MUSIC, settings.simulateVenueMusic)
+            .putBoolean(KEY_SIM_UNMATCHED, settings.simulateUnmatchedSong)
+            .putBoolean(KEY_TRANSLATION, settings.enableTranslation)
+            .putString(KEY_TARGET_LANG, settings.targetLanguageCode)
+            .putBoolean(KEY_SHOW_ORIGINAL, settings.showOriginalWithTranslation)
             .apply()
     }
 
@@ -149,5 +165,13 @@ class SecurePreferences(private val context: Context) {
         private const val KEY_UNPROCESSED_AUDIO = "prefer_unprocessed_audio"
         private const val KEY_USE_GEMINI_NANO = "use_gemini_nano"
         private const val KEY_MIC_DIRECTION = "mic_direction"
+        private const val KEY_SONG_CANCEL = "enable_song_cancel"
+        private const val KEY_ANC_FALLBACK = "enable_anc_fallback"
+        private const val KEY_VOICE_PEEL = "enable_voice_peel"
+        private const val KEY_SIM_MUSIC = "simulate_venue_music"
+        private const val KEY_SIM_UNMATCHED = "simulate_unmatched_song"
+        private const val KEY_TRANSLATION = "enable_translation"
+        private const val KEY_TARGET_LANG = "target_language_code"
+        private const val KEY_SHOW_ORIGINAL = "show_original_with_translation"
     }
 }
