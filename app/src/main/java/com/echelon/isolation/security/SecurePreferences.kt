@@ -1,0 +1,153 @@
+package com.echelon.isolation.security
+
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import com.echelon.isolation.model.AppSettings
+import com.echelon.isolation.model.MicDirectionPreset
+import java.nio.ByteBuffer
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+class SecurePreferences(private val context: Context) {
+
+    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun loadSettings(): AppSettings {
+        val decryptedKey = decryptApiKey(prefs.getString(KEY_API_CIPHERTEXT, null))
+        val presetName = prefs.getString(KEY_MIC_DIRECTION, MicDirectionPreset.AWAY_FACING_CROWD.name)
+        val preset = runCatching { MicDirectionPreset.valueOf(presetName ?: "") }
+            .getOrDefault(MicDirectionPreset.AWAY_FACING_CROWD)
+
+        return AppSettings(
+            geminiApiKey = decryptedKey,
+            geminiModel = prefs.getString(KEY_MODEL, "auto") ?: "auto",
+            batchIntervalSec = prefs.getInt(KEY_BATCH_INTERVAL_SEC, 6).coerceIn(4, 10),
+            minConfidenceFilter = prefs.getFloat(KEY_MIN_CONFIDENCE, 0.0f).coerceIn(0f, 0.85f),
+            calmMode = prefs.getBoolean(KEY_CALM_MODE, true),
+            liveHeadphoneSolo = prefs.getBoolean(KEY_HEADPHONE_SOLO, false),
+            superActuaTrueBlack = prefs.getBoolean(KEY_TRUE_BLACK, true),
+            preferUnprocessedAudio = prefs.getBoolean(KEY_UNPROCESSED_AUDIO, true),
+            useGeminiNanoOnDevice = prefs.getBoolean(KEY_USE_GEMINI_NANO, true),
+            micDirectionPreset = preset
+        )
+    }
+
+    fun saveSettings(settings: AppSettings) {
+        val encrypted = if (settings.geminiApiKey.isBlank()) {
+            null
+        } else {
+            encryptApiKey(settings.geminiApiKey.trim())
+        }
+        prefs.edit()
+            .putString(KEY_API_CIPHERTEXT, encrypted)
+            .putString(KEY_MODEL, settings.geminiModel)
+            .putInt(KEY_BATCH_INTERVAL_SEC, settings.batchIntervalSec.coerceIn(4, 10))
+            .putFloat(KEY_MIN_CONFIDENCE, settings.minConfidenceFilter.coerceIn(0f, 0.85f))
+            .putBoolean(KEY_CALM_MODE, settings.calmMode)
+            .putBoolean(KEY_HEADPHONE_SOLO, settings.liveHeadphoneSolo)
+            .putBoolean(KEY_TRUE_BLACK, settings.superActuaTrueBlack)
+            .putBoolean(KEY_UNPROCESSED_AUDIO, settings.preferUnprocessedAudio)
+            .putBoolean(KEY_USE_GEMINI_NANO, settings.useGeminiNanoOnDevice)
+            .putString(KEY_MIC_DIRECTION, settings.micDirectionPreset.name)
+            .apply()
+    }
+
+    private fun getOrCreateMasterKey(): SecretKey? {
+        return runCatching {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+            if (existing != null) return@runCatching existing
+
+            val keyGenerator = KeyGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_AES,
+                ANDROID_KEYSTORE
+            )
+            val useStrongBox = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                context.packageManager.hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)
+
+            try {
+                keyGenerator.init(buildKeyGenSpec(useStrongBox))
+                keyGenerator.generateKey()
+            } catch (_: Throwable) {
+                keyGenerator.init(buildKeyGenSpec(false))
+                keyGenerator.generateKey()
+            }
+        }.getOrNull()
+    }
+
+    private fun buildKeyGenSpec(useStrongBox: Boolean): KeyGenParameterSpec {
+        val builder = KeyGenParameterSpec.Builder(
+            KEY_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setRandomizedEncryptionRequired(true)
+
+        if (useStrongBox && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            builder.setIsStrongBoxBacked(true)
+        }
+        return builder.build()
+    }
+
+    private fun encryptApiKey(plainText: String): String? {
+        val key = getOrCreateMasterKey() ?: return null
+        return runCatching {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val ciphertext = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+            val packed = ByteBuffer.allocate(4 + iv.size + ciphertext.size)
+                .putInt(iv.size)
+                .put(iv)
+                .put(ciphertext)
+                .array()
+            Base64.encodeToString(packed, Base64.NO_WRAP)
+        }.getOrNull()
+    }
+
+    private fun decryptApiKey(encoded: String?): String {
+        if (encoded.isNullOrBlank()) return ""
+        val key = getOrCreateMasterKey() ?: return ""
+        return runCatching {
+            val packed = Base64.decode(encoded, Base64.NO_WRAP)
+            val buffer = ByteBuffer.wrap(packed)
+            val ivLen = buffer.int
+            if (ivLen <= 0 || ivLen > 32) return@runCatching ""
+            val iv = ByteArray(ivLen)
+            buffer.get(iv)
+            val ciphertext = ByteArray(buffer.remaining())
+            buffer.get(ciphertext)
+
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            String(cipher.doFinal(ciphertext), Charsets.UTF_8)
+        }.getOrDefault("")
+    }
+
+    companion object {
+        private const val PREFS_NAME = "echelon_secure_settings"
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val KEY_ALIAS = "echelon_api_key_master"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+
+        private const val KEY_API_CIPHERTEXT = "api_key_enc"
+        private const val KEY_MODEL = "gemini_model"
+        private const val KEY_BATCH_INTERVAL_SEC = "batch_interval_sec"
+        private const val KEY_MIN_CONFIDENCE = "min_confidence"
+        private const val KEY_CALM_MODE = "calm_mode"
+        private const val KEY_HEADPHONE_SOLO = "headphone_solo"
+        private const val KEY_TRUE_BLACK = "super_actua_true_black"
+        private const val KEY_UNPROCESSED_AUDIO = "prefer_unprocessed_audio"
+        private const val KEY_USE_GEMINI_NANO = "use_gemini_nano"
+        private const val KEY_MIC_DIRECTION = "mic_direction"
+    }
+}

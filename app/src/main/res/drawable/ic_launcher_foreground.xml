@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Three converging/separated acoustic wave lanes -->
+    <path
+        android:pathData="M24,42 Q39,30 54,42 T84,42"
+        android:strokeColor="#2DD4BF"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.5" />
+    <path
+        android:pathData="M24,54 Q39,40 54,54 T84,54"
+        android:strokeColor="#F1F5F9"
+        android:strokeLineCap="round"
+        android:strokeWidth="5.5" />
+    <path
+        android:pathData="M24,66 Q39,54 54,66 T84,66"
+        android:strokeColor="#818CF8"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.5" />
+</vector>

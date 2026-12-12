@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Echelon</string>
+    <string name="notification_channel_name">Echelon Audio Isolation</string>
+    <string name="notification_channel_desc">Keeps real-time foreground and batched background conversation isolation active</string>
+</resources>

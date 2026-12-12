@@ -1,0 +1,460 @@
+package com.echelon.isolation.ai
+
+import android.util.Base64
+import com.echelon.isolation.dsp.SeparatedSpeakerCluster
+import com.echelon.isolation.model.DecodedSpan
+import com.echelon.isolation.model.OverlapSeverity
+import com.echelon.isolation.pipeline.SpeakerProfileSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.TimeUnit
+
+@Serializable
+data class GeminiBatchResponse(
+    val ambientSummary: String = "",
+    val utterances: List<GeminiUtteranceDto> = emptyList()
+)
+
+@Serializable
+data class GeminiUtteranceDto(
+    val speakerId: String,
+    val speakerDescriptor: String = "",
+    val role: String = "BACKGROUND",
+    val startOffsetMs: Long = 0L,
+    val endOffsetMs: Long = 0L,
+    val transcript: String = "",
+    val overallConfidence: Float = 0.5f,
+    val acousticClarity: Float = 0.6f,
+    val overlapSeverity: String = "MODERATE",
+    val spans: List<DecodedSpan> = emptyList()
+)
+
+data class KeyVerificationResult(
+    val isValid: Boolean,
+    val recommendedModel: String?,
+    val availableModels: List<String>,
+    val message: String
+)
+
+sealed class GeminiDecodeResult {
+    data class Success(
+        val modelUsed: String,
+        val response: GeminiBatchResponse
+    ) : GeminiDecodeResult()
+
+    data class Failure(
+        val reason: String,
+        val isAuthError: Boolean = false
+    ) : GeminiDecodeResult()
+}
+
+class GeminiOverlapDecoder(
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+) {
+    @Volatile
+    private var cachedAutoModel: String? = null
+
+    suspend fun verifyKeyAndDiscoverModels(apiKey: String): KeyVerificationResult =
+        withContext(Dispatchers.IO) {
+            val trimmed = apiKey.trim()
+            if (trimmed.isBlank()) {
+                return@withContext KeyVerificationResult(
+                    isValid = false,
+                    recommendedModel = null,
+                    availableModels = emptyList(),
+                    message = "Enter a Gemini API key first."
+                )
+            }
+
+            val request = Request.Builder()
+                .url("$BASE_URL/models")
+                .header("x-goog-api-key", trimmed)
+                .get()
+                .build()
+
+            try {
+                client.newCall(request).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val msg = if (resp.code == 401 || resp.code == 403) {
+                            "API key rejected (HTTP ${resp.code}). Verify key permissions in Google AI Studio."
+                        } else {
+                            "Model discovery failed (HTTP ${resp.code})."
+                        }
+                        return@withContext KeyVerificationResult(false, null, emptyList(), msg)
+                    }
+
+                    val discovered = parseDiscoveredModels(body)
+                    val recommended = DEFAULT_CANDIDATE_MODELS.firstOrNull { cand ->
+                        discovered.any { it.equals(cand, ignoreCase = true) }
+                    } ?: discovered.firstOrNull()
+
+                    if (recommended != null) {
+                        cachedAutoModel = recommended
+                    }
+
+                    KeyVerificationResult(
+                        isValid = true,
+                        recommendedModel = recommended,
+                        availableModels = discovered,
+                        message = if (recommended != null) {
+                            "Key verified • Using $recommended"
+                        } else {
+                            "Key verified (${discovered.size} models)"
+                        }
+                    )
+                }
+            } catch (t: Throwable) {
+                KeyVerificationResult(
+                    isValid = false,
+                    recommendedModel = null,
+                    availableModels = emptyList(),
+                    message = "Network error: ${t.message ?: "unable to reach Gemini API"}"
+                )
+            }
+        }
+
+    suspend fun decodeBatch(
+        apiKey: String,
+        preferredModel: String,
+        batchWavBytes: ByteArray,
+        activeSpeakers: List<SpeakerProfileSnapshot>,
+        clusters: List<SeparatedSpeakerCluster>,
+        nanoDraftHints: Map<String, String>,
+        recentForegroundText: String
+    ): GeminiDecodeResult = withContext(Dispatchers.IO) {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isBlank()) {
+            return@withContext GeminiDecodeResult.Failure("No Gemini API key configured")
+        }
+
+        val candidates = resolveCandidateModels(preferredModel)
+        val audioBase64 = Base64.encodeToString(batchWavBytes, Base64.NO_WRAP)
+        val contextPrompt = buildContextPrompt(
+            activeSpeakers = activeSpeakers,
+            clusters = clusters,
+            nanoDraftHints = nanoDraftHints,
+            recentForegroundText = recentForegroundText
+        )
+        val requestJson = buildGenerateContentPayload(audioBase64, contextPrompt)
+        val mediaType = "application/json; charset=utf-8".toMediaType()
+
+        var lastError = "Unable to decode audio batch"
+        for (modelId in candidates) {
+            val url = "$BASE_URL/models/$modelId:generateContent"
+            val request = Request.Builder()
+                .url(url)
+                .header("x-goog-api-key", trimmedKey)
+                .post(requestJson.toRequestBody(mediaType))
+                .build()
+
+            try {
+                client.newCall(request).execute().use { resp ->
+                    val rawBody = resp.body?.string().orEmpty()
+                    when {
+                        resp.isSuccessful -> {
+                            val parsed = extractBatchResponseFromApiBody(rawBody)
+                            if (parsed != null) {
+                                if (preferredModel == "auto") {
+                                    cachedAutoModel = modelId
+                                }
+                                return@withContext GeminiDecodeResult.Success(modelId, parsed)
+                            } else {
+                                lastError = "Gemini returned unparseable JSON payload"
+                            }
+                        }
+                        resp.code == 404 -> {
+                            lastError = "Model $modelId unavailable (HTTP 404)"
+                        }
+                        resp.code == 401 || resp.code == 403 -> {
+                            return@withContext GeminiDecodeResult.Failure(
+                                reason = "Gemini API auth rejected (HTTP ${resp.code})",
+                                isAuthError = true
+                            )
+                        }
+                        else -> {
+                            lastError = "Gemini HTTP ${resp.code}"
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                lastError = "Network error: ${t.message ?: "request failed"}"
+            }
+        }
+
+        GeminiDecodeResult.Failure(lastError)
+    }
+
+    private fun resolveCandidateModels(preferredModel: String): List<String> {
+        if (preferredModel != "auto" && preferredModel.isNotBlank()) {
+            return (listOf(preferredModel.trim()) + DEFAULT_CANDIDATE_MODELS).distinct()
+        }
+        val cached = cachedAutoModel
+        return if (cached != null) {
+            (listOf(cached) + DEFAULT_CANDIDATE_MODELS).distinct()
+        } else {
+            DEFAULT_CANDIDATE_MODELS
+        }
+    }
+
+    private fun buildContextPrompt(
+        activeSpeakers: List<SpeakerProfileSnapshot>,
+        clusters: List<SeparatedSpeakerCluster>,
+        nanoDraftHints: Map<String, String>,
+        recentForegroundText: String
+    ): String {
+        val payload = buildJsonObject {
+            put("recentForegroundContext", recentForegroundText.takeLast(240))
+            put("trackedSpeakers", buildJsonArray {
+                activeSpeakers.forEach { spk ->
+                    add(buildJsonObject {
+                        put("speakerId", spk.speakerId)
+                        put("label", spk.displayLabel)
+                        put("topicHint", spk.topicHint)
+                        put("meanPitchHz", spk.meanPitchHz.toInt())
+                        put("previousTailTranscript", spk.tailTranscript.takeLast(140))
+                    })
+                }
+            })
+            put("onDeviceDspClusters", buildJsonArray {
+                clusters.forEach { c ->
+                    add(buildJsonObject {
+                        put("clusterId", c.localClusterId)
+                        put("meanPitchHz", c.meanPitchHz.toInt())
+                        put("snrDb", c.snrDb)
+                        put("overlapRatio", c.overlapRatio)
+                        put("acousticClarity", c.acousticClarity)
+                        put("startOffsetMs", c.startOffsetMs)
+                        put("endOffsetMs", c.endOffsetMs)
+                        val draft = nanoDraftHints[c.localClusterId]
+                        if (!draft.isNullOrBlank()) {
+                            put("onDeviceNanoStemDraft", draft)
+                        }
+                    })
+                }
+            })
+        }
+        return "Analyze this single-microphone crowded-room WAV clip (including overlapping speakers) " +
+            "and separate every distinct conversation thread using these acoustic priors:\n$payload"
+    }
+
+    private fun buildGenerateContentPayload(audioBase64: String, textPrompt: String): String {
+        val root = buildJsonObject {
+            put("systemInstruction", buildJsonObject {
+                put("parts", buildJsonArray {
+                    add(buildJsonObject {
+                        put(
+                            "text",
+                            """
+                            You are an expert computational auditory scene analyzer and overlapping multi-speaker speech decoder.
+                            The input is a single-microphone audio clip recorded in a crowded environment with simultaneous conversations.
+                            Tasks:
+                            1. Separate all audible simultaneous speakers and group them by conversation thread (`FOREGROUND` for the closest/primary speaker, `BACKGROUND` for every distinct surrounding conversation).
+                            2. Reuse existing `speakerId` values from `trackedSpeakers` whenever pitch, timbre, and topic match; otherwise create `SPK_1`, `SPK_2`, etc.
+                            3. Provide a concise `speakerDescriptor` (2-4 words, e.g., "Booth Left • Travel" or "Counter • Coffee Order").
+                            4. Transcribe each speaker's utterances in the clip. Do NOT repeat words already present at the end of `previousTailTranscript` across the 1.2s overlap boundary.
+                            5. Honestly calibrate `overallConfidence` (0.0-1.0) and `acousticClarity` (0.0-1.0). Break each utterance into word/phrase `spans` where `isAiDecoded = true` marks words you contextually inferred or reconstructed through heavy overlap rather than heard cleanly, and give those spans appropriately lower confidence.
+                            """.trimIndent()
+                        )
+                    })
+                })
+            })
+            put("contents", buildJsonArray {
+                add(buildJsonObject {
+                    put("role", "user")
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject {
+                            put("inlineData", buildJsonObject {
+                                put("mimeType", "audio/wav")
+                                put("data", audioBase64)
+                            })
+                        })
+                        add(buildJsonObject {
+                            put("text", textPrompt)
+                        })
+                    })
+                })
+            })
+            put("generationConfig", buildJsonObject {
+                put("temperature", 0.15)
+                put("responseMimeType", "application/json")
+                put("responseSchema", buildResponseSchema())
+            })
+        }
+        return root.toString()
+    }
+
+    private fun buildResponseSchema(): JsonObject = buildJsonObject {
+        put("type", "OBJECT")
+        put("properties", buildJsonObject {
+            put("ambientSummary", buildJsonObject { put("type", "STRING") })
+            put("utterances", buildJsonObject {
+                put("type", "ARRAY")
+                put("items", buildJsonObject {
+                    put("type", "OBJECT")
+                    put("properties", buildJsonObject {
+                        put("speakerId", buildJsonObject { put("type", "STRING") })
+                        put("speakerDescriptor", buildJsonObject { put("type", "STRING") })
+                        put("role", buildJsonObject {
+                            put("type", "STRING")
+                            put("enum", JsonArray(listOf(JsonPrimitive("FOREGROUND"), JsonPrimitive("BACKGROUND"))))
+                        })
+                        put("startOffsetMs", buildJsonObject { put("type", "INTEGER") })
+                        put("endOffsetMs", buildJsonObject { put("type", "INTEGER") })
+                        put("transcript", buildJsonObject { put("type", "STRING") })
+                        put("overallConfidence", buildJsonObject { put("type", "NUMBER") })
+                        put("acousticClarity", buildJsonObject { put("type", "NUMBER") })
+                        put("overlapSeverity", buildJsonObject {
+                            put("type", "STRING")
+                            put("enum", JsonArray(listOf("NONE", "LOW", "MODERATE", "SEVERE").map { JsonPrimitive(it) }))
+                        })
+                        put("spans", buildJsonObject {
+                            put("type", "ARRAY")
+                            put("items", buildJsonObject {
+                                put("type", "OBJECT")
+                                put("properties", buildJsonObject {
+                                    put("text", buildJsonObject { put("type", "STRING") })
+                                    put("confidence", buildJsonObject { put("type", "NUMBER") })
+                                    put("isAiDecoded", buildJsonObject { put("type", "BOOLEAN") })
+                                })
+                                put("required", JsonArray(listOf("text", "confidence", "isAiDecoded").map { JsonPrimitive(it) }))
+                            })
+                        })
+                    })
+                    put(
+                        "required",
+                        JsonArray(
+                            listOf("speakerId", "role", "transcript", "overallConfidence", "overlapSeverity")
+                                .map { JsonPrimitive(it) }
+                        )
+                    )
+                })
+            })
+        })
+        put("required", JsonArray(listOf(JsonPrimitive("utterances"))))
+    }
+
+    companion object {
+        private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+        val DEFAULT_CANDIDATE_MODELS = listOf(
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash"
+        )
+
+        private val json = Json {
+            ignoreUnknownKeys = true
+            isLenient = true
+            coerceInputValues = true
+        }
+
+        fun parseDiscoveredModels(rawBody: String): List<String> {
+            return runCatching {
+                val root = json.parseToJsonElement(rawBody).jsonObject
+                val models = root["models"]?.jsonArray ?: return@runCatching emptyList()
+                models.mapNotNull { elem ->
+                    val obj = elem.jsonObject
+                    val fullName = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+                    val shortName = fullName.removePrefix("models/")
+                    val methods = obj["supportedGenerationMethods"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                        ?: emptyList()
+                    val supportsGenerate = "generateContent" in methods
+                    val isMultimodalGemini = shortName.contains("gemini", ignoreCase = true) &&
+                        !shortName.contains("tts", ignoreCase = true) &&
+                        !shortName.contains("embedding", ignoreCase = true) &&
+                        !shortName.contains("imagen", ignoreCase = true) &&
+                        !shortName.contains("veo", ignoreCase = true)
+                    if (supportsGenerate && isMultimodalGemini) shortName else null
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        fun extractBatchResponseFromApiBody(apiBody: String): GeminiBatchResponse? {
+            return runCatching {
+                val root = json.parseToJsonElement(apiBody).jsonObject
+                val candidates = root["candidates"]?.jsonArray ?: return@runCatching null
+                val first = candidates.firstOrNull()?.jsonObject ?: return@runCatching null
+                val parts = first["content"]?.jsonObject?.get("parts")?.jsonArray ?: return@runCatching null
+                val text = parts.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }
+                    .joinToString("\n")
+                parseGeminiBatchJson(text)
+            }.getOrNull()
+        }
+
+        fun parseGeminiBatchJson(rawText: String): GeminiBatchResponse? {
+            val trimmed = rawText.trim()
+            if (trimmed.isEmpty()) return null
+            val cleaned = trimmed
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+            return runCatching {
+                json.decodeFromString(GeminiBatchResponse.serializer(), cleaned)
+            }.getOrNull()
+        }
+
+        fun calibrateConfidence(
+            geminiConfidence: Float,
+            clusterAcousticClarity: Float
+        ): Float {
+            val g = geminiConfidence.coerceIn(0f, 1f)
+            val a = clusterAcousticClarity.coerceIn(0f, 1f)
+            return (0.75f * g + 0.25f * a).coerceIn(0.05f, 0.99f)
+        }
+
+        fun parseOverlapSeverity(raw: String, fallback: OverlapSeverity): OverlapSeverity {
+            return runCatching {
+                OverlapSeverity.valueOf(raw.trim().uppercase())
+            }.getOrDefault(fallback)
+        }
+
+        fun deduplicateOverlapPrefix(
+            previousTail: String,
+            newTranscript: String
+        ): String {
+            val cleanNew = newTranscript.trim()
+            if (cleanNew.isEmpty() || previousTail.isBlank()) return cleanNew
+
+            val prevWords = previousTail.trim().split(Regex("\\s+"))
+            val newWords = cleanNew.split(Regex("\\s+"))
+            val maxK = minOf(prevWords.size, newWords.size, 10)
+
+            for (k in maxK downTo 2) {
+                val tailSlice = prevWords.takeLast(k).map { normalizeToken(it) }
+                val headSlice = newWords.take(k).map { normalizeToken(it) }
+                if (tailSlice == headSlice) {
+                    val remainder = newWords.drop(k).joinToString(" ").trim()
+                    return remainder
+                }
+            }
+            return cleanNew
+        }
+
+        private fun normalizeToken(token: String): String {
+            return token.lowercase().replace(Regex("[^a-z0-9']"), "")
+        }
+    }
+}

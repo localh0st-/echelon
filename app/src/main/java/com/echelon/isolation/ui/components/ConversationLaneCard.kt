@@ -1,0 +1,238 @@
+package com.echelon.isolation.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.echelon.isolation.model.ConversationThread
+import com.echelon.isolation.model.DecodedUtterance
+import com.echelon.isolation.model.OverlapSeverity
+import com.echelon.isolation.ui.theme.AccentTeal
+import com.echelon.isolation.ui.theme.CardSurfaceElevated
+import com.echelon.isolation.ui.theme.HairlineBorder
+import com.echelon.isolation.ui.theme.LanePalette
+import com.echelon.isolation.ui.theme.TextMuted
+import com.echelon.isolation.ui.theme.TextSecondary
+import com.echelon.isolation.ui.theme.confidenceColor
+
+@Composable
+fun ConversationLaneCard(
+    thread: ConversationThread,
+    playingUtteranceId: String?,
+    calmMode: Boolean,
+    onPromoteToForeground: () -> Unit,
+    onToggleMute: () -> Unit,
+    onPlayUtterance: (DecodedUtterance) -> Unit,
+    onOpenUtteranceBreakdown: (DecodedUtterance) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val haptics = LocalHapticFeedback.current
+    val laneColor = LanePalette[thread.colorIndex % LanePalette.size]
+    val shape = RoundedCornerShape(18.dp)
+    val autoDimmed = calmMode && thread.averageConfidence < 0.45f && !thread.isPinnedToForeground
+    val isCollapsed = thread.isMuted || autoDimmed
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .border(
+                width = if (thread.isPinnedToForeground) 1.5.dp else 1.dp,
+                color = if (thread.isPinnedToForeground) AccentTeal else HairlineBorder,
+                shape = shape
+            ),
+        shape = shape,
+        color = MaterialTheme.colorScheme.surface
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(4.dp)
+                        .height(34.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(laneColor)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = thread.displayLabel,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1
+                        )
+                        if (thread.isPinnedToForeground) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "FOCUSED",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AccentTeal,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    Text(
+                        text = buildString {
+                            append(thread.topicHint)
+                            if (thread.meanPitchHz > 0f) {
+                                append(" • ~${thread.meanPitchHz.toInt()} Hz")
+                            }
+                            append(" • ${thread.proximityLabel}")
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary,
+                        maxLines = 1
+                    )
+                }
+
+                val avgPct = (thread.averageConfidence * 100).toInt().coerceIn(5, 99)
+                val avgColor = confidenceColor(thread.averageConfidence)
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(avgColor.copy(alpha = 0.16f))
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "$avgPct%",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = avgColor,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onPromoteToForeground()
+                    }
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CenterFocusStrong,
+                        contentDescription = "Focus speaker in foreground",
+                        tint = if (thread.isPinnedToForeground) AccentTeal else TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                IconButton(onClick = onToggleMute) {
+                    Icon(
+                        imageVector = if (thread.isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                        contentDescription = if (thread.isMuted) "Unmute lane" else "Mute lane",
+                        tint = if (thread.isMuted) TextMuted else TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            if (isCollapsed) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = if (thread.isMuted) {
+                        "Lane muted • Tap speaker icon to expand"
+                    } else {
+                        "Low-confidence lane quieted by Calm Mode (tap audio or focus to inspect)"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted
+                )
+            } else {
+                Spacer(modifier = Modifier.height(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    thread.utterances.takeLast(3).forEach { utterance ->
+                        val isPlaying = playingUtteranceId == utterance.id
+                        val uttColor = confidenceColor(
+                            utterance.overallConfidence,
+                            utterance.spans.any { it.isAiDecoded }
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(CardSurfaceElevated)
+                                .clickable { onOpenUtteranceBreakdown(utterance) }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                ConfidenceTextRenderer(
+                                    spans = utterance.spans,
+                                    fallbackText = utterance.text
+                                )
+                                Spacer(modifier = Modifier.height(5.dp))
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    val pct = (utterance.overallConfidence * 100).toInt().coerceIn(5, 99)
+                                    Text(
+                                        text = "$pct% conf",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = uttColor
+                                    )
+                                    if (utterance.overlapSeverity != OverlapSeverity.NONE) {
+                                        Text(
+                                            text = "Overlap: ${utterance.overlapSeverity.name.lowercase()}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = TextSecondary
+                                        )
+                                    }
+                                    Text(
+                                        text = "Tap for breakdown",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = TextMuted
+                                    )
+                                }
+                            }
+
+                            if (!utterance.isolatedWavPath.isNullOrBlank()) {
+                                IconButton(
+                                    onClick = { onPlayUtterance(utterance) },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (isPlaying) "Stop isolated clip" else "Play isolated clip",
+                                        tint = if (isPlaying) AccentTeal else laneColor
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
