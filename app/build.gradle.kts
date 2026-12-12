@@ -13,8 +13,8 @@ android {
         applicationId = "com.echelon.isolation"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0-pixel11pro"
+        versionCode = 4
+        versionName = "0.3.0-pixel11pro"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
