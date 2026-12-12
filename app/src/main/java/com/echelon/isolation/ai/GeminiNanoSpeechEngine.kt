@@ -3,6 +3,7 @@ package com.echelon.isolation.ai
 import android.content.Context
 import android.media.AudioFormat
 import android.os.ParcelFileDescriptor
+import com.echelon.isolation.audio.PlatformPcmSpeechTranscriber
 import com.google.mlkit.genai.common.DownloadStatus
 import com.google.mlkit.genai.common.FeatureStatus
 import com.google.mlkit.genai.common.audio.AudioSource
@@ -26,8 +27,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.Locale
 
 class GeminiNanoSpeechEngine(private val context: Context) {
@@ -41,7 +40,10 @@ class GeminiNanoSpeechEngine(private val context: Context) {
     private val _isAdvancedNanoMode = MutableStateFlow(false)
     val isAdvancedNanoMode: StateFlow<Boolean> = _isAdvancedNanoMode.asStateFlow()
 
-    private var activeRecognizer: SpeechRecognizer? = null
+    // Separate clients prevent foreground streaming from causing BUSY errors on background stem decoding
+    private var foregroundRecognizer: SpeechRecognizer? = null
+    private var batchStemRecognizer: SpeechRecognizer? = null
+
     private var streamingJob: Job? = null
     private var writerJob: Job? = null
     private var pcmChannel: Channel<ByteArray>? = null
@@ -56,7 +58,8 @@ class GeminiNanoSpeechEngine(private val context: Context) {
             when (status) {
                 FeatureStatus.AVAILABLE -> {
                     runCatching { advancedClient.warmup() }
-                    activeRecognizer = advancedClient
+                    foregroundRecognizer = advancedClient
+                    batchStemRecognizer = createClient(SpeechRecognizerOptions.Mode.MODE_ADVANCED)
                     _isAdvancedNanoMode.value = true
                     _isAvailable.value = true
                     _statusLabel.value = "Gemini Nano v4 Ready"
@@ -68,7 +71,8 @@ class GeminiNanoSpeechEngine(private val context: Context) {
                     val downloaded = attemptDownload(advancedClient)
                     if (downloaded) {
                         runCatching { advancedClient.warmup() }
-                        activeRecognizer = advancedClient
+                        foregroundRecognizer = advancedClient
+                        batchStemRecognizer = createClient(SpeechRecognizerOptions.Mode.MODE_ADVANCED)
                         _isAvailable.value = true
                         _statusLabel.value = "Gemini Nano v4 Ready"
                         return@withContext true
@@ -84,7 +88,8 @@ class GeminiNanoSpeechEngine(private val context: Context) {
             val status = runCatching { basicClient.checkStatus() }.getOrDefault(FeatureStatus.UNAVAILABLE)
             if (status == FeatureStatus.AVAILABLE) {
                 runCatching { basicClient.warmup() }
-                activeRecognizer = basicClient
+                foregroundRecognizer = basicClient
+                batchStemRecognizer = createClient(SpeechRecognizerOptions.Mode.MODE_BASIC)
                 _isAdvancedNanoMode.value = false
                 _isAvailable.value = true
                 _statusLabel.value = "AICore On-Device ASR"
@@ -94,7 +99,8 @@ class GeminiNanoSpeechEngine(private val context: Context) {
                 _statusLabel.value = "AICore Downloading..."
                 if (attemptDownload(basicClient)) {
                     runCatching { basicClient.warmup() }
-                    activeRecognizer = basicClient
+                    foregroundRecognizer = basicClient
+                    batchStemRecognizer = createClient(SpeechRecognizerOptions.Mode.MODE_BASIC)
                     _isAdvancedNanoMode.value = false
                     _isAvailable.value = true
                     _statusLabel.value = "AICore On-Device ASR"
@@ -106,7 +112,7 @@ class GeminiNanoSpeechEngine(private val context: Context) {
 
         _isAdvancedNanoMode.value = false
         _isAvailable.value = false
-        _statusLabel.value = "Platform On-Device ASR"
+        _statusLabel.value = "Pixel Speech Pipe ASR"
         false
     }
 
@@ -145,7 +151,7 @@ class GeminiNanoSpeechEngine(private val context: Context) {
         onFinal: (text: String, confidenceHint: Float) -> Unit,
         onFallbackRequired: (String) -> Unit
     ): Boolean {
-        val recognizer = activeRecognizer ?: return false
+        val recognizer = foregroundRecognizer ?: return false
         stopForegroundPcmStream()
 
         val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull() ?: return false
@@ -154,14 +160,10 @@ class GeminiNanoSpeechEngine(private val context: Context) {
         activeReadPfd = readPfd
         activeWritePfd = writePfd
 
-        val channel = Channel<ByteArray>(capacity = 64)
+        val channel = Channel<ByteArray>(capacity = 96)
         pcmChannel = channel
 
-        val audioFormat = AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(16000)
-            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-            .build()
+        val audioFormat = buildMono16kAudioFormat()
 
         writerJob = scope.launch(Dispatchers.IO) {
             val stream = ParcelFileDescriptor.AutoCloseOutputStream(writePfd)
@@ -226,12 +228,7 @@ class GeminiNanoSpeechEngine(private val context: Context) {
 
     fun offerIsolatedForegroundPcm(pcmHop: ShortArray) {
         val ch = pcmChannel ?: return
-        val bytes = ByteArray(pcmHop.size * 2)
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        for (sample in pcmHop) {
-            bb.putShort(sample)
-        }
-        ch.trySend(bytes)
+        ch.trySend(PlatformPcmSpeechTranscriber.pcmToLittleEndianBytes(pcmHop))
     }
 
     fun stopForegroundPcmStream() {
@@ -241,23 +238,46 @@ class GeminiNanoSpeechEngine(private val context: Context) {
         writerJob = null
         streamingJob?.cancel()
         streamingJob = null
-        runCatching { activeRecognizer }
         runCatching { activeWritePfd?.close() }
         runCatching { activeReadPfd?.close() }
         activeWritePfd = null
         activeReadPfd = null
     }
 
-    suspend fun transcribeStemFile(wavFile: File): String? = withContext(Dispatchers.IO) {
-        val recognizer = activeRecognizer ?: return@withContext null
-        if (!wavFile.exists() || wavFile.length() < 128L) return@withContext null
+    suspend fun transcribeStemPcm(
+        pcmSamples: ShortArray,
+        fallbackWavFile: File? = null
+    ): String? = withContext(Dispatchers.IO) {
+        val recognizer = batchStemRecognizer ?: return@withContext null
+        if (pcmSamples.size < 2000) return@withContext null
 
         oneShotMutex.withLock {
-            withTimeoutOrNull(4_500L) {
-                var bestText: String? = null
+            // Primary attempt: raw PCM16 over ParcelFileDescriptor ONE_SHOT pipe with explicit AudioFormat
+            val pfdResult = withTimeoutOrNull(4_500L) {
+                val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull() ?: return@withTimeoutOrNull null
+                val readPfd = pipe[0]
+                val writePfd = pipe[1]
+
+                val writer = launch(Dispatchers.IO) {
+                    runCatching {
+                        ParcelFileDescriptor.AutoCloseOutputStream(writePfd).use { out ->
+                            out.write(PlatformPcmSpeechTranscriber.pcmToLittleEndianBytes(pcmSamples))
+                            // 350ms trailing silence for endpointing
+                            out.write(ByteArray((16000 * 2 * 35) / 100))
+                            out.flush()
+                        }
+                    }
+                }
+
+                val segments = mutableListOf<String>()
+                var latestPartial = ""
                 runCatching {
                     val request = speechRecognizerRequest {
-                        audioSource = AudioSource.fromFile(wavFile)
+                        audioSource = AudioSource.fromPfd(
+                            readPfd,
+                            AudioSource.Mode.ONE_SHOT,
+                            buildMono16kAudioFormat()
+                        )
                         recognitionOptions {
                             enableWordTiming = true
                         }
@@ -265,23 +285,67 @@ class GeminiNanoSpeechEngine(private val context: Context) {
                     recognizer.startRecognition(request).collect { response ->
                         when (response) {
                             is SpeechRecognizerResponse.PartialTextResponse -> {
-                                if (response.text.isNotBlank()) bestText = response.text.trim()
+                                if (response.text.isNotBlank()) latestPartial = response.text.trim()
                             }
                             is SpeechRecognizerResponse.FinalTextResponse -> {
-                                if (response.text.isNotBlank()) bestText = response.text.trim()
+                                if (response.text.isNotBlank()) segments.add(response.text.trim())
                             }
                             else -> Unit
                         }
                     }
                 }
-                bestText
+                writer.cancel()
+                runCatching { readPfd.close() }
+                segments.joinToString(" ").trim().ifBlank { latestPartial.trim() }.takeIf { it.isNotBlank() }
             }
+
+            if (!pfdResult.isNullOrBlank()) {
+                return@withLock pfdResult
+            }
+
+            // Secondary attempt: WAV file AudioSource
+            if (fallbackWavFile != null && fallbackWavFile.exists() && fallbackWavFile.length() > 128L) {
+                return@withLock withTimeoutOrNull(4_000L) {
+                    val segments = mutableListOf<String>()
+                    var latestPartial = ""
+                    runCatching {
+                        val request = speechRecognizerRequest {
+                            audioSource = AudioSource.fromFile(fallbackWavFile)
+                            recognitionOptions { enableWordTiming = true }
+                        }
+                        recognizer.startRecognition(request).collect { response ->
+                            when (response) {
+                                is SpeechRecognizerResponse.PartialTextResponse -> {
+                                    if (response.text.isNotBlank()) latestPartial = response.text.trim()
+                                }
+                                is SpeechRecognizerResponse.FinalTextResponse -> {
+                                    if (response.text.isNotBlank()) segments.add(response.text.trim())
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+                    segments.joinToString(" ").trim().ifBlank { latestPartial.trim() }.takeIf { it.isNotBlank() }
+                }
+            }
+
+            null
         }
+    }
+
+    private fun buildMono16kAudioFormat(): AudioFormat {
+        return AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(16000)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
     }
 
     fun release() {
         stopForegroundPcmStream()
-        runCatching { activeRecognizer?.close() }
-        activeRecognizer = null
+        runCatching { foregroundRecognizer?.close() }
+        runCatching { batchStemRecognizer?.close() }
+        foregroundRecognizer = null
+        batchStemRecognizer = null
     }
 }

@@ -151,3 +151,16 @@ enum class ThreadFilterMode(val label: String) {
     HIGH_CONFIDENCE("≥70% Conf"),
     FOCUSED("Focused")
 }
+
+enum class DashboardTab(val label: String) {
+    LANES("Conversation Lanes"),
+    TRANSCRIPTS("All Transcriptions")
+}
+
+data class TranscriptLogEntry(
+    val utterance: DecodedUtterance,
+    val speakerLabel: String,
+    val topicHint: String,
+    val colorIndex: Int,
+    val isForeground: Boolean
+)

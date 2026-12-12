@@ -160,7 +160,10 @@ class GeminiOverlapDecoder(
         val mediaType = "application/json; charset=utf-8".toMediaType()
 
         var lastError = "Unable to decode audio batch"
-        for (modelId in candidates) {
+        val triedModels = mutableSetOf<String>()
+
+        suspend fun tryModel(modelId: String): GeminiDecodeResult? {
+            if (!triedModels.add(modelId)) return null
             val url = "$BASE_URL/models/$modelId:generateContent"
             val request = Request.Builder()
                 .url(url)
@@ -178,7 +181,7 @@ class GeminiOverlapDecoder(
                                 if (preferredModel == "auto") {
                                     cachedAutoModel = modelId
                                 }
-                                return@withContext GeminiDecodeResult.Success(modelId, parsed)
+                                return GeminiDecodeResult.Success(modelId, parsed)
                             } else {
                                 lastError = "Gemini returned unparseable JSON payload"
                             }
@@ -187,7 +190,7 @@ class GeminiOverlapDecoder(
                             lastError = "Model $modelId unavailable (HTTP 404)"
                         }
                         resp.code == 401 || resp.code == 403 -> {
-                            return@withContext GeminiDecodeResult.Failure(
+                            return GeminiDecodeResult.Failure(
                                 reason = "Gemini API auth rejected (HTTP ${resp.code})",
                                 isAuthError = true
                             )
@@ -199,6 +202,19 @@ class GeminiOverlapDecoder(
                 }
             } catch (t: Throwable) {
                 lastError = "Network error: ${t.message ?: "request failed"}"
+            }
+            return null
+        }
+
+        for (modelId in candidates) {
+            tryModel(modelId)?.let { return@withContext it }
+        }
+
+        // Dynamic /v1beta/models discovery fallback if hardcoded IDs were not found
+        val discovery = verifyKeyAndDiscoverModels(trimmedKey)
+        if (discovery.isValid) {
+            for (discovered in discovery.availableModels.take(3)) {
+                tryModel(discovered)?.let { return@withContext it }
             }
         }
 
@@ -360,7 +376,8 @@ class GeminiOverlapDecoder(
             "gemini-3.8-flash",
             "gemini-3.6-flash",
             "gemini-3.5-flash-lite",
-            "gemini-2.5-flash"
+            "gemini-2.5-flash",
+            "gemini-2.0-flash"
         )
 
         private val json = Json {

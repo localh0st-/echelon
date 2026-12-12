@@ -1,6 +1,8 @@
 package com.echelon.isolation.ai
 
 import com.echelon.isolation.audio.CrowdedRoomSimulator
+import com.echelon.isolation.audio.PlatformPcmSpeechTranscriber
+import com.echelon.isolation.dsp.AudioGainNormalizer
 import com.echelon.isolation.dsp.BatchSeparationResult
 import com.echelon.isolation.dsp.SeparatedSpeakerCluster
 import com.echelon.isolation.model.DecodedSpan
@@ -31,10 +33,12 @@ data class OfflineDecodedCluster(
 
 class OfflineBatchDecoder(
     private val nanoSpeechEngine: GeminiNanoSpeechEngine,
+    private val platformPcmTranscriber: PlatformPcmSpeechTranscriber,
     private val simulator: CrowdedRoomSimulator
 ) {
     suspend fun decodeOfflineBatch(
         separation: BatchSeparationResult,
+        normalizedStemsByCluster: Map<String, ShortArray>,
         stemFilesByCluster: Map<String, File>,
         isSimulationMode: Boolean,
         useGeminiNano: Boolean
@@ -46,48 +50,77 @@ class OfflineBatchDecoder(
         val results = mutableListOf<OfflineDecodedCluster>()
         for (cluster in separation.clusters) {
             val stemFile = stemFilesByCluster[cluster.localClusterId]
-            val nanoText = if (useGeminiNano && nanoSpeechEngine.isAvailable.value && stemFile != null) {
-                nanoSpeechEngine.transcribeStemFile(stemFile)?.trim()
+            val normalizedPcm = normalizedStemsByCluster[cluster.localClusterId]
+                ?: AudioGainNormalizer.normalizeSpeechStem(cluster.stemPcm)
+
+            // Tier 1: Tensor G6 AICore Gemini Nano v4
+            val nanoText = if (useGeminiNano && nanoSpeechEngine.isAvailable.value) {
+                nanoSpeechEngine.transcribeStemPcm(normalizedPcm, stemFile)?.trim()
             } else {
                 null
             }
 
-            val (spans, transcript, source, conf) = if (!nanoText.isNullOrBlank()) {
+            if (!nanoText.isNullOrBlank()) {
                 val words = nanoText.split(Regex("\\s+")).filter { it.isNotBlank() }
                 val spanList = buildHeuristicConfidenceSpans(words, cluster)
-                val blendedConf = (cluster.acousticClarity * 0.55f + 0.35f).coerceIn(0.25f, 0.94f)
-                Quadruple(spanList, nanoText, DecoderSource.GEMINI_NANO_TENSOR, blendedConf)
-            } else {
-                val summary = "Voice activity isolated (~${cluster.meanPitchHz.toInt()} Hz, ${cluster.snrDb.toInt()} dB SNR)"
-                val span = DecodedSpan(
-                    text = summary,
-                    confidence = cluster.acousticClarity,
-                    isAiDecoded = false
+                val blendedConf = (cluster.acousticClarity * 0.45f + 0.45f).coerceIn(0.30f, 0.95f)
+                results.add(
+                    OfflineDecodedCluster(
+                        speakerKey = cluster.localClusterId,
+                        displayLabel = "Speaker (~${cluster.meanPitchHz.toInt()} Hz)",
+                        topicHint = "Gemini Nano v4 Stem",
+                        proximityLabel = estimateProximityLabel(cluster.snrDb),
+                        role = StreamRole.BACKGROUND,
+                        transcript = nanoText,
+                        spans = spanList,
+                        overallConfidence = blendedConf,
+                        acousticClarity = cluster.acousticClarity,
+                        overlapSeverity = cluster.overlapSeverity,
+                        snrDb = cluster.snrDb,
+                        meanPitchHz = cluster.meanPitchHz,
+                        voiceprint = cluster.voiceprint,
+                        isolatedWavPath = stemFile?.absolutePath,
+                        startOffsetMs = cluster.startOffsetMs,
+                        endOffsetMs = cluster.endOffsetMs,
+                        decoderSource = DecoderSource.GEMINI_NANO_TENSOR
+                    )
                 )
-                Quadruple(listOf(span), summary, DecoderSource.OFFLINE_DSP, cluster.acousticClarity)
+                continue
             }
 
-            results.add(
-                OfflineDecodedCluster(
-                    speakerKey = cluster.localClusterId,
-                    displayLabel = "Speaker (~${cluster.meanPitchHz.toInt()} Hz)",
-                    topicHint = if (source == DecoderSource.GEMINI_NANO_TENSOR) "Tensor G6 Nano Stem" else "Acoustic Stem Isolated",
-                    proximityLabel = estimateProximityLabel(cluster.snrDb),
-                    role = StreamRole.BACKGROUND,
-                    transcript = transcript,
-                    spans = spans,
-                    overallConfidence = conf,
-                    acousticClarity = cluster.acousticClarity,
-                    overlapSeverity = cluster.overlapSeverity,
-                    snrDb = cluster.snrDb,
-                    meanPitchHz = cluster.meanPitchHz,
-                    voiceprint = cluster.voiceprint,
-                    isolatedWavPath = stemFile?.absolutePath,
-                    startOffsetMs = cluster.startOffsetMs,
-                    endOffsetMs = cluster.endOffsetMs,
-                    decoderSource = source
+            // Tier 2: Android SpeechRecognizer EXTRA_AUDIO_SOURCE PCM pipe (On-device -> Google Speech Services)
+            val platformResult = platformPcmTranscriber.transcribeStemPcm(normalizedPcm)
+            if (platformResult != null && platformResult.text.isNotBlank()) {
+                val blendedConf = GeminiOverlapDecoder.calibrateConfidence(
+                    geminiConfidence = platformResult.confidence,
+                    clusterAcousticClarity = cluster.acousticClarity
                 )
-            )
+                results.add(
+                    OfflineDecodedCluster(
+                        speakerKey = cluster.localClusterId,
+                        displayLabel = "Speaker (~${cluster.meanPitchHz.toInt()} Hz)",
+                        topicHint = if (platformResult.usedOfflineEngine) {
+                            "On-Device ASR Stem"
+                        } else {
+                            "Speech Services Stem"
+                        },
+                        proximityLabel = estimateProximityLabel(cluster.snrDb),
+                        role = StreamRole.BACKGROUND,
+                        transcript = platformResult.text,
+                        spans = platformResult.spans,
+                        overallConfidence = blendedConf,
+                        acousticClarity = cluster.acousticClarity,
+                        overlapSeverity = cluster.overlapSeverity,
+                        snrDb = cluster.snrDb,
+                        meanPitchHz = cluster.meanPitchHz,
+                        voiceprint = cluster.voiceprint,
+                        isolatedWavPath = stemFile?.absolutePath,
+                        startOffsetMs = cluster.startOffsetMs,
+                        endOffsetMs = cluster.endOffsetMs,
+                        decoderSource = DecoderSource.ON_DEVICE_LIVE
+                    )
+                )
+            }
         }
         return results
     }
@@ -147,7 +180,7 @@ class OfflineBatchDecoder(
         cluster: SeparatedSpeakerCluster
     ): List<DecodedSpan> {
         if (words.isEmpty()) return emptyList()
-        val base = (0.45f + 0.45f * cluster.acousticClarity).coerceIn(0.30f, 0.95f)
+        val base = (0.48f + 0.44f * cluster.acousticClarity).coerceIn(0.32f, 0.95f)
         return listOf(
             DecodedSpan(
                 text = words.joinToString(" "),
@@ -162,11 +195,4 @@ class OfflineBatchDecoder(
         snrDb >= 3f -> "Mid-field"
         else -> "Far-field"
     }
-
-    private data class Quadruple<A, B, C, D>(
-        val first: A,
-        val second: B,
-        val third: C,
-        val fourth: D
-    )
 }

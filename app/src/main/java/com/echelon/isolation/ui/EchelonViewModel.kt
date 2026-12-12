@@ -1,16 +1,19 @@
 package com.echelon.isolation.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.echelon.isolation.EchelonApp
 import com.echelon.isolation.ai.KeyVerificationResult
 import com.echelon.isolation.model.AppSettings
 import com.echelon.isolation.model.ConversationThread
+import com.echelon.isolation.model.DashboardTab
 import com.echelon.isolation.model.DecodedUtterance
 import com.echelon.isolation.model.ForegroundLiveState
 import com.echelon.isolation.model.PixelHardwareProfile
 import com.echelon.isolation.model.ThreadFilterMode
+import com.echelon.isolation.model.TranscriptLogEntry
 import com.echelon.isolation.pipeline.CaptureMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -35,6 +38,9 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
     val activeBatchEngineLabel: StateFlow<String> = coordinator.activeBatchEngineLabel
     val playingUtteranceId: StateFlow<String?> = coordinator.playingUtteranceId
     val statusBannerMessage: StateFlow<String?> = coordinator.statusBannerMessage
+
+    private val _selectedTab = MutableStateFlow(DashboardTab.TRANSCRIPTS)
+    val selectedTab: StateFlow<DashboardTab> = _selectedTab.asStateFlow()
 
     private val _filterMode = MutableStateFlow(ThreadFilterMode.ALL)
     val filterMode: StateFlow<ThreadFilterMode> = _filterMode.asStateFlow()
@@ -80,9 +86,37 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
+    val filteredTranscriptHistory: StateFlow<List<TranscriptLogEntry>> = combine(
+        coordinator.transcriptHistory,
+        _filterMode,
+        settings
+    ) { entries, filter, appSettings ->
+        val minConf = appSettings.minConfidenceFilter
+        entries.filter { entry ->
+            val passesMin = entry.utterance.overallConfidence >= minConf
+            val passesMode = when (filter) {
+                ThreadFilterMode.ALL -> true
+                ThreadFilterMode.HIGH_CONFIDENCE -> entry.utterance.overallConfidence >= 0.70f || entry.isForeground
+                ThreadFilterMode.FOCUSED -> entry.isForeground || entry.utterance.overallConfidence >= 0.55f
+            }
+            passesMin && passesMode
+        }.asReversed() // Newest transcriptions right at the top for effortless reading
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    fun selectTab(tab: DashboardTab) {
+        _selectedTab.value = tab
+    }
+
     fun startLiveMic() = coordinator.startLiveMicrophone()
 
     fun startCrowdSimulator() = coordinator.startCrowdSimulator()
+
+    fun importAudioFile(uri: Uri) {
+        _selectedTab.value = DashboardTab.TRANSCRIPTS
+        coordinator.importAndTranscribeWavUri(uri)
+    }
+
+    fun buildPlainTextTranscript(): String = coordinator.buildPlainTextTranscriptExport()
 
     fun stopCapture() = coordinator.stopCapture()
 
@@ -110,6 +144,24 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
 
     fun openConfidenceBreakdown(thread: ConversationThread, utterance: DecodedUtterance) {
         _selectedUtteranceForSheet.value = thread to utterance
+    }
+
+    fun openConfidenceBreakdownFromEntry(entry: TranscriptLogEntry) {
+        val syntheticThread = ConversationThread(
+            speakerId = entry.utterance.speakerId,
+            displayLabel = entry.speakerLabel,
+            topicHint = entry.topicHint,
+            colorIndex = entry.colorIndex,
+            meanPitchHz = 0f,
+            proximityLabel = if (entry.isForeground) "Foreground" else "Background",
+            voiceprint = FloatArray(0),
+            utterances = listOf(entry.utterance),
+            averageConfidence = entry.utterance.overallConfidence,
+            isPinnedToForeground = entry.isForeground,
+            isMuted = false,
+            lastActiveMs = entry.utterance.timestampMs
+        )
+        _selectedUtteranceForSheet.value = syntheticThread to entry.utterance
     }
 
     fun dismissConfidenceBreakdown() {

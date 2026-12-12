@@ -6,6 +6,7 @@ import com.echelon.isolation.ai.GeminiNanoSpeechEngine
 import com.echelon.isolation.ai.GeminiOverlapDecoder
 import com.echelon.isolation.ai.OfflineBatchDecoder
 import com.echelon.isolation.device.Pixel11ProOptimizer
+import com.echelon.isolation.dsp.AudioGainNormalizer
 import com.echelon.isolation.dsp.MonoMultiSpeakerSeparator
 import com.echelon.isolation.dsp.SeparatedSpeakerCluster
 import com.echelon.isolation.dsp.WavEncoder
@@ -60,7 +61,7 @@ class BackgroundBatchProcessor(
     private val _effectiveIntervalSec = MutableStateFlow(6)
     val effectiveIntervalSec: StateFlow<Int> = _effectiveIntervalSec.asStateFlow()
 
-    private val _ambientSummary = MutableStateFlow("Ready to isolate surrounding conversations")
+    private val _ambientSummary = MutableStateFlow("Ready to isolate & transcribe conversations")
     val ambientSummary: StateFlow<String> = _ambientSummary.asStateFlow()
 
     private val _activeBatchEngineLabel = MutableStateFlow("Standby")
@@ -84,7 +85,8 @@ class BackgroundBatchProcessor(
         settingsProvider: () -> AppSettings,
         isSimulationProvider: () -> Boolean,
         recentForegroundProvider: () -> String,
-        onForegroundPromotionCandidate: ((ConversationThread) -> Unit)? = null
+        onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
+        onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
         stop()
         synchronized(ringLock) {
@@ -127,12 +129,48 @@ class BackgroundBatchProcessor(
                             bgPcm = bgSnap,
                             settings = settings,
                             isSimulation = isSimulationProvider(),
-                            recentForeground = recentForegroundProvider()
+                            recentForeground = recentForegroundProvider(),
+                            onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
+                            onCloudForegroundDecoded = onCloudForegroundDecoded
                         )
                     }
                 }
             }
         }
+    }
+
+    suspend fun processImportedAudioPcm(
+        fullPcm: ShortArray,
+        settings: AppSettings,
+        onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
+        onCloudForegroundDecoded: (DecodedUtterance) -> Unit
+    ) {
+        val windowSamples = sampleRate * 6
+        val overlapSamples = (sampleRate * 1.0f).toInt()
+        val step = (windowSamples - overlapSamples).coerceAtLeast(sampleRate * 2)
+        var offset = 0
+        var chunkIdx = 0
+
+        while (offset < fullPcm.size) {
+            val end = minOf(fullPcm.size, offset + windowSamples)
+            val slice = fullPcm.copyOfRange(offset, end)
+            if (slice.size >= sampleRate / 2) {
+                chunkIdx++
+                _ambientSummary.value = "Transcribing imported audio chunk $chunkIdx…"
+                processSnapshot(
+                    rawPcm = slice,
+                    bgPcm = slice,
+                    settings = settings,
+                    isSimulation = false,
+                    recentForeground = "",
+                    onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
+                    onCloudForegroundDecoded = onCloudForegroundDecoded
+                )
+            }
+            if (end >= fullPcm.size) break
+            offset += step
+        }
+        _ambientSummary.value = "Finished transcribing imported audio (${_threads.value.size} speaker lane(s))"
     }
 
     private fun snapshotWindow(requestedSamples: Int): Pair<ShortArray, ShortArray> {
@@ -158,15 +196,20 @@ class BackgroundBatchProcessor(
         bgPcm: ShortArray,
         settings: AppSettings,
         isSimulation: Boolean,
-        recentForeground: String
+        recentForeground: String,
+        onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
+        onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
         val separation = separator.separateBatch(rawPcm, bgPcm)
         val batchTimestamp = System.currentTimeMillis()
         val stemFiles = mutableMapOf<String, File>()
+        val normalizedStems = mutableMapOf<String, ShortArray>()
 
         for (cluster in separation.clusters) {
+            val normalized = AudioGainNormalizer.normalizeSpeechStem(cluster.stemPcm)
+            normalizedStems[cluster.localClusterId] = normalized
             val file = File(stemsDir, "stem_${batchTimestamp}_${cluster.localClusterId}.wav")
-            WavEncoder.writeToFile(file, cluster.stemPcm, sampleRate = sampleRate, channels = 1)
+            WavEncoder.writeToFile(file, normalized, sampleRate = sampleRate, channels = 1)
             stemFiles[cluster.localClusterId] = file
         }
         pruneOldStems()
@@ -176,15 +219,17 @@ class BackgroundBatchProcessor(
             val nanoDrafts = mutableMapOf<String, String>()
             if (settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value) {
                 for (cluster in separation.clusters.take(2)) {
-                    val file = stemFiles[cluster.localClusterId] ?: continue
-                    val draft = nanoSpeechEngine.transcribeStemFile(file)
+                    val normPcm = normalizedStems[cluster.localClusterId] ?: continue
+                    val file = stemFiles[cluster.localClusterId]
+                    val draft = nanoSpeechEngine.transcribeStemPcm(normPcm, file)
                     if (!draft.isNullOrBlank()) {
                         nanoDrafts[cluster.localClusterId] = draft
                     }
                 }
             }
 
-            val batchWavBytes = WavEncoder.encodeToBytes(rawPcm, sampleRate = sampleRate, channels = 1)
+            val normalizedMix = AudioGainNormalizer.normalizeSpeechStem(rawPcm, targetPeak = 24000f, maxGain = 6.0f)
+            val batchWavBytes = WavEncoder.encodeToBytes(normalizedMix, sampleRate = sampleRate, channels = 1)
             val snapshots = speakerRegistry.getSnapshots()
             when (
                 val result = geminiDecoder.decodeBatch(
@@ -206,20 +251,24 @@ class BackgroundBatchProcessor(
                         utterances = result.response.utterances,
                         clusters = separation.clusters,
                         stemFiles = stemFiles,
-                        batchTimestamp = batchTimestamp
+                        batchTimestamp = batchTimestamp,
+                        rawBatchPcm = normalizedMix,
+                        onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
+                        onCloudForegroundDecoded = onCloudForegroundDecoded
                     )
                     _threads.value = speakerRegistry.getThreads()
                     return
                 }
                 is GeminiDecodeResult.Failure -> {
-                    _activeBatchEngineLabel.value = "Fallback (${result.reason})"
+                    _activeBatchEngineLabel.value = "On-Device Fallback (${result.reason})"
                 }
             }
         }
 
-        // Offline / Tensor G6 Nano / Simulation path
+        // On-device ASR (Tensor G6 Gemini Nano v4 -> Android SpeechRecognizer EXTRA_AUDIO_SOURCE Pipe)
         val offlineDecoded = offlineDecoder.decodeOfflineBatch(
             separation = separation,
+            normalizedStemsByCluster = normalizedStems,
             stemFilesByCluster = stemFiles,
             isSimulationMode = isSimulation,
             useGeminiNano = settings.useGeminiNanoOnDevice
@@ -227,18 +276,20 @@ class BackgroundBatchProcessor(
 
         _activeBatchEngineLabel.value = when {
             isSimulation -> "Crowd Simulator + DSP"
-            settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value -> "Gemini Nano v4 (Offline)"
-            else -> "On-Device DSP Separation"
+            settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value -> "Gemini Nano v4 Stem ASR"
+            else -> "Pixel Pipe Stem ASR"
         }
 
         if (isSimulation) {
-            _ambientSummary.value = "Simulated café: ${offlineDecoded.size} isolated background lanes • Overlap ${
+            _ambientSummary.value = "Simulated café: ${offlineDecoded.size} transcribed lanes • Overlap ${
                 (separation.overallOverlapRatio * 100).toInt()
             }%"
-        } else if (separation.clusters.isNotEmpty()) {
-            _ambientSummary.value = "${separation.clusters.size} background voice cluster(s) • Noise floor ${
+        } else if (offlineDecoded.isNotEmpty()) {
+            _ambientSummary.value = "${offlineDecoded.size} background voice(s) transcribed • Noise floor ${
                 separation.ambientNoiseFloorDb.toInt()
             } dBFS"
+        } else if (separation.clusters.isNotEmpty()) {
+            _ambientSummary.value = "Waiting for clear background speech (${separation.clusters.size} low-SNR sound cluster)"
         }
 
         for (item in offlineDecoded) {
@@ -296,6 +347,14 @@ class BackgroundBatchProcessor(
                 voiceprint = item.voiceprint,
                 utterance = utterance
             )
+
+            val updatedThread = speakerRegistry.getThreads().firstOrNull { it.speakerId == matchedSpeakerId }
+            onBackgroundUtteranceAdded(
+                updatedThread?.displayLabel ?: item.displayLabel,
+                updatedThread?.topicHint ?: item.topicHint,
+                updatedThread?.colorIndex ?: 0,
+                utterance
+            )
         }
 
         _threads.value = speakerRegistry.getThreads()
@@ -305,17 +364,69 @@ class BackgroundBatchProcessor(
         utterances: List<com.echelon.isolation.ai.GeminiUtteranceDto>,
         clusters: List<SeparatedSpeakerCluster>,
         stemFiles: Map<String, File>,
-        batchTimestamp: Long
+        batchTimestamp: Long,
+        rawBatchPcm: ShortArray,
+        onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
+        onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
+        var savedMixFile: File? = null
+
         for (dto in utterances) {
+            val cleanTranscript = dto.transcript.trim()
+            if (cleanTranscript.isEmpty()) continue
+
             val role = if (dto.role.equals("FOREGROUND", ignoreCase = true)) {
                 StreamRole.FOREGROUND
             } else {
                 StreamRole.BACKGROUND
             }
-            if (role == StreamRole.FOREGROUND) continue
 
             val matchedCluster = findClosestClusterForUtterance(dto, clusters)
+            val clarity = matchedCluster?.acousticClarity ?: dto.acousticClarity.coerceIn(0.1f, 0.99f)
+            val calibratedConf = GeminiOverlapDecoder.calibrateConfidence(dto.overallConfidence, clarity)
+            val severity = GeminiOverlapDecoder.parseOverlapSeverity(
+                dto.overlapSeverity,
+                matchedCluster?.overlapSeverity ?: OverlapSeverity.LOW
+            )
+            val wavPath = matchedCluster?.let { stemFiles[it.localClusterId]?.absolutePath }
+                ?: run {
+                    if (savedMixFile == null) {
+                        savedMixFile = WavEncoder.writeToFile(
+                            File(stemsDir, "stem_${batchTimestamp}_MIX.wav"),
+                            rawBatchPcm,
+                            sampleRate = sampleRate,
+                            channels = 1
+                        )
+                    }
+                    savedMixFile?.absolutePath
+                }
+            val snrDb = matchedCluster?.snrDb ?: 8.5f
+
+            if (role == StreamRole.FOREGROUND) {
+                val fgSpans = if (dto.spans.isNotEmpty()) {
+                    dto.spans.map { it.copy(confidence = it.confidence.coerceIn(0.05f, 0.99f)) }
+                } else {
+                    listOf(DecodedSpan(cleanTranscript, calibratedConf, isAiDecoded = false))
+                }
+                val fgUtterance = DecodedUtterance(
+                    id = UUID.randomUUID().toString(),
+                    speakerId = "SPK_FG",
+                    role = StreamRole.FOREGROUND,
+                    timestampMs = batchTimestamp,
+                    durationMs = (dto.endOffsetMs - dto.startOffsetMs).coerceAtLeast(600L),
+                    text = cleanTranscript,
+                    spans = fgSpans,
+                    overallConfidence = calibratedConf,
+                    acousticClarity = clarity,
+                    overlapSeverity = severity,
+                    snrDb = snrDb,
+                    isolatedWavPath = wavPath,
+                    decoderSource = DecoderSource.GEMINI_CLOUD_AI
+                )
+                onCloudForegroundDecoded(fgUtterance)
+                continue
+            }
+
             val speakerId = speakerRegistry.matchOrCreateByVoiceprint(
                 voiceprint = matchedCluster?.voiceprint ?: FloatArray(16) { 0.25f },
                 pitchHz = matchedCluster?.meanPitchHz ?: 0f,
@@ -323,16 +434,10 @@ class BackgroundBatchProcessor(
             )
 
             val tail = speakerRegistry.getTailTranscript(speakerId)
-            val dedupText = GeminiOverlapDecoder.deduplicateOverlapPrefix(tail, dto.transcript)
+            val dedupText = GeminiOverlapDecoder.deduplicateOverlapPrefix(tail, cleanTranscript)
             if (dedupText.isBlank()) continue
 
-            val clarity = matchedCluster?.acousticClarity ?: dto.acousticClarity.coerceIn(0.1f, 0.99f)
-            val calibratedConf = GeminiOverlapDecoder.calibrateConfidence(dto.overallConfidence, clarity)
-            val severity = GeminiOverlapDecoder.parseOverlapSeverity(
-                dto.overlapSeverity,
-                matchedCluster?.overlapSeverity ?: OverlapSeverity.MODERATE
-            )
-            val spans = if (dto.spans.isNotEmpty() && dedupText == dto.transcript.trim()) {
+            val spans = if (dto.spans.isNotEmpty() && dedupText == cleanTranscript) {
                 dto.spans.map {
                     it.copy(confidence = it.confidence.coerceIn(0.05f, 0.99f))
                 }
@@ -345,9 +450,6 @@ class BackgroundBatchProcessor(
                     )
                 )
             }
-
-            val wavPath = matchedCluster?.let { stemFiles[it.localClusterId]?.absolutePath }
-            val snrDb = matchedCluster?.snrDb ?: 6.0f
 
             val utterance = DecodedUtterance(
                 id = UUID.randomUUID().toString(),
@@ -373,6 +475,14 @@ class BackgroundBatchProcessor(
                 pitchHz = matchedCluster?.meanPitchHz ?: 0f,
                 voiceprint = matchedCluster?.voiceprint,
                 utterance = utterance
+            )
+
+            val updatedThread = speakerRegistry.getThreads().firstOrNull { it.speakerId == speakerId }
+            onBackgroundUtteranceAdded(
+                updatedThread?.displayLabel ?: dto.speakerDescriptor.ifBlank { speakerId },
+                updatedThread?.topicHint ?: "Gemini Cloud Isolated",
+                updatedThread?.colorIndex ?: 0,
+                utterance
             )
         }
     }
@@ -403,7 +513,7 @@ class BackgroundBatchProcessor(
     fun clearAll() {
         speakerRegistry.clear()
         _threads.value = emptyList()
-        _ambientSummary.value = "Cleared conversation lanes"
+        _ambientSummary.value = "Cleared conversation transcriptions"
     }
 
     fun stop() {

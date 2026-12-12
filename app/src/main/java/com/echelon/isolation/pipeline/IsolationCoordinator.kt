@@ -2,6 +2,7 @@ package com.echelon.isolation.pipeline
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import com.echelon.isolation.ai.GeminiNanoSpeechEngine
 import com.echelon.isolation.ai.GeminiOverlapDecoder
@@ -9,11 +10,13 @@ import com.echelon.isolation.ai.KeyVerificationResult
 import com.echelon.isolation.ai.OfflineBatchDecoder
 import com.echelon.isolation.audio.CrowdedRoomSimulator
 import com.echelon.isolation.audio.IsolatedAudioPlayer
+import com.echelon.isolation.audio.PlatformPcmSpeechTranscriber
 import com.echelon.isolation.audio.RealtimeForegroundTranscriber
 import com.echelon.isolation.audio.SingleMicCaptureEngine
 import com.echelon.isolation.device.Pixel11ProOptimizer
 import com.echelon.isolation.dsp.MonoMultiSpeakerSeparator
 import com.echelon.isolation.dsp.RealtimeForegroundIsolator
+import com.echelon.isolation.dsp.WavEncoder
 import com.echelon.isolation.model.AppSettings
 import com.echelon.isolation.model.ConversationThread
 import com.echelon.isolation.model.DecodedSpan
@@ -24,6 +27,7 @@ import com.echelon.isolation.model.MicDirectionPreset
 import com.echelon.isolation.model.OverlapSeverity
 import com.echelon.isolation.model.PixelHardwareProfile
 import com.echelon.isolation.model.StreamRole
+import com.echelon.isolation.model.TranscriptLogEntry
 import com.echelon.isolation.security.SecurePreferences
 import com.echelon.isolation.service.AudioIsolationService
 import kotlinx.coroutines.CoroutineScope
@@ -41,7 +45,8 @@ import java.util.UUID
 enum class CaptureMode {
     STOPPED,
     LIVE_MICROPHONE,
-    CROWD_SIMULATOR
+    CROWD_SIMULATOR,
+    IMPORTING_FILE
 }
 
 class IsolationCoordinator(private val context: Context) {
@@ -51,9 +56,14 @@ class IsolationCoordinator(private val context: Context) {
     private val securePrefs = SecurePreferences(context)
     val pixelOptimizer = Pixel11ProOptimizer(context)
     val nanoSpeechEngine = GeminiNanoSpeechEngine(context)
+    private val platformPcmTranscriber = PlatformPcmSpeechTranscriber(context)
     private val geminiDecoder = GeminiOverlapDecoder()
     private val simulator = CrowdedRoomSimulator()
-    private val offlineDecoder = OfflineBatchDecoder(nanoSpeechEngine, simulator)
+    private val offlineDecoder = OfflineBatchDecoder(
+        nanoSpeechEngine = nanoSpeechEngine,
+        platformPcmTranscriber = platformPcmTranscriber,
+        simulator = simulator
+    )
 
     private val foregroundIsolator = RealtimeForegroundIsolator()
     private val multiSpeakerSeparator = MonoMultiSpeakerSeparator()
@@ -61,7 +71,10 @@ class IsolationCoordinator(private val context: Context) {
 
     private val singleMicEngine = SingleMicCaptureEngine(pixelOptimizer)
     private val audioPlayer = IsolatedAudioPlayer(pixelOptimizer)
-    private val foregroundTranscriber = RealtimeForegroundTranscriber(context, nanoSpeechEngine)
+    private val foregroundTranscriber = RealtimeForegroundTranscriber(
+        nanoSpeechEngine = nanoSpeechEngine,
+        platformPcmTranscriber = platformPcmTranscriber
+    )
 
     private val batchProcessor = BackgroundBatchProcessor(
         context = context,
@@ -81,6 +94,9 @@ class IsolationCoordinator(private val context: Context) {
 
     private val _foregroundState = MutableStateFlow(ForegroundLiveState())
     val foregroundState: StateFlow<ForegroundLiveState> = _foregroundState.asStateFlow()
+
+    private val _transcriptHistory = MutableStateFlow<List<TranscriptLogEntry>>(emptyList())
+    val transcriptHistory: StateFlow<List<TranscriptLogEntry>> = _transcriptHistory.asStateFlow()
 
     private val _hardwareProfile = MutableStateFlow(refreshHardwareProfileSnapshot())
     val hardwareProfile: StateFlow<PixelHardwareProfile> = _hardwareProfile.asStateFlow()
@@ -151,8 +167,8 @@ class IsolationCoordinator(private val context: Context) {
             onPartialText = { text, asrConf ->
                 updateForegroundLiveText(text, asrConf)
             },
-            onFinalText = { text, asrConf ->
-                appendFinalizedForegroundLine(text, asrConf)
+            onFinalText = { text, spans, asrConf ->
+                appendFinalizedForegroundLine(text, spans, asrConf)
             }
         )
 
@@ -175,6 +191,20 @@ class IsolationCoordinator(private val context: Context) {
             recentForegroundProvider = {
                 val live = _foregroundState.value
                 (live.finalizedLines.takeLast(2).map { it.text } + live.liveText).joinToString(" ")
+            },
+            onBackgroundUtteranceAdded = { label, topic, colorIdx, utterance ->
+                appendTranscriptHistoryEntry(
+                    TranscriptLogEntry(
+                        utterance = utterance,
+                        speakerLabel = label,
+                        topicHint = topic,
+                        colorIndex = colorIdx,
+                        isForeground = false
+                    )
+                )
+            },
+            onCloudForegroundDecoded = { cloudFgUtterance ->
+                ingestCloudForegroundUtterance(cloudFgUtterance)
             }
         )
     }
@@ -190,7 +220,7 @@ class IsolationCoordinator(private val context: Context) {
             useGeminiNano = false,
             isSimulationMode = true,
             onPartialText = { _, _ -> },
-            onFinalText = { _, _ -> }
+            onFinalText = { _, _, _ -> }
         )
 
         simulator.start(
@@ -198,7 +228,11 @@ class IsolationCoordinator(private val context: Context) {
             onHopGenerated = { hop -> onIncomingAudioHop(hop) },
             onSimulatedForegroundPhrase = { phrase, isFinal ->
                 if (isFinal) {
-                    appendFinalizedForegroundLine(phrase, asrConfidence = 0.92f)
+                    appendFinalizedForegroundLine(
+                        text = phrase,
+                        spans = listOf(DecodedSpan(phrase, 0.92f, isAiDecoded = false)),
+                        asrConfidence = 0.92f
+                    )
                 } else {
                     updateForegroundLiveText(phrase, asrConfidence = 0.87f)
                 }
@@ -212,8 +246,69 @@ class IsolationCoordinator(private val context: Context) {
             recentForegroundProvider = {
                 val live = _foregroundState.value
                 (live.finalizedLines.takeLast(2).map { it.text } + live.liveText).joinToString(" ")
+            },
+            onBackgroundUtteranceAdded = { label, topic, colorIdx, utterance ->
+                appendTranscriptHistoryEntry(
+                    TranscriptLogEntry(
+                        utterance = utterance,
+                        speakerLabel = label,
+                        topicHint = topic,
+                        colorIndex = colorIdx,
+                        isForeground = false
+                    )
+                )
+            },
+            onCloudForegroundDecoded = { cloudFgUtterance ->
+                ingestCloudForegroundUtterance(cloudFgUtterance)
             }
         )
+    }
+
+    fun importAndTranscribeWavUri(uri: Uri) {
+        stopCapture()
+        _captureMode.value = CaptureMode.IMPORTING_FILE
+        scope.launch(Dispatchers.IO) {
+            try {
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes == null || bytes.size < 48) {
+                    _statusBannerMessage.value = "Could not read selected audio file."
+                    _captureMode.value = CaptureMode.STOPPED
+                    return@launch
+                }
+                val pcm = runCatching { WavEncoder.decodeFromBytes(bytes) }.getOrNull()
+                if (pcm == null || pcm.isEmpty()) {
+                    _statusBannerMessage.value = "Please select a 16-bit PCM .wav audio file."
+                    _captureMode.value = CaptureMode.STOPPED
+                    return@launch
+                }
+
+                batchProcessor.processImportedAudioPcm(
+                    fullPcm = pcm,
+                    settings = _settings.value,
+                    onBackgroundUtteranceAdded = { label, topic, colorIdx, utterance ->
+                        appendTranscriptHistoryEntry(
+                            TranscriptLogEntry(
+                                utterance = utterance,
+                                speakerLabel = label,
+                                topicHint = topic,
+                                colorIndex = colorIdx,
+                                isForeground = false
+                            )
+                        )
+                    },
+                    onCloudForegroundDecoded = { cloudFgUtterance ->
+                        ingestCloudForegroundUtterance(cloudFgUtterance)
+                    }
+                )
+                _statusBannerMessage.value = "Audio file separated & transcribed."
+            } catch (t: Throwable) {
+                _statusBannerMessage.value = "Audio import failed: ${t.message ?: "invalid format"}"
+            } finally {
+                if (_captureMode.value == CaptureMode.IMPORTING_FILE) {
+                    _captureMode.value = CaptureMode.STOPPED
+                }
+            }
+        }
     }
 
     private fun onIncomingAudioHop(hop: ShortArray) {
@@ -274,7 +369,11 @@ class IsolationCoordinator(private val context: Context) {
         }
     }
 
-    private fun appendFinalizedForegroundLine(text: String, asrConfidence: Float?) {
+    private fun appendFinalizedForegroundLine(
+        text: String,
+        spans: List<DecodedSpan>,
+        asrConfidence: Float?
+    ) {
         val clean = text.trim()
         if (clean.isEmpty()) return
         val conf = if (asrConfidence != null) {
@@ -287,6 +386,7 @@ class IsolationCoordinator(private val context: Context) {
             nanoSpeechEngine.isAvailable.value && _settings.value.useGeminiNanoOnDevice -> DecoderSource.GEMINI_NANO_TENSOR
             else -> DecoderSource.ON_DEVICE_LIVE
         }
+        val finalSpans = if (spans.isNotEmpty()) spans else listOf(DecodedSpan(clean, conf, isAiDecoded = false))
         val utterance = DecodedUtterance(
             id = UUID.randomUUID().toString(),
             speakerId = "SPK_FG",
@@ -294,7 +394,7 @@ class IsolationCoordinator(private val context: Context) {
             timestampMs = System.currentTimeMillis(),
             durationMs = 2200L,
             text = clean,
-            spans = listOf(DecodedSpan(clean, conf, isAiDecoded = false)),
+            spans = finalSpans,
             overallConfidence = conf,
             acousticClarity = latestInstantConfidence,
             overlapSeverity = if (latestOverlap) OverlapSeverity.LOW else OverlapSeverity.NONE,
@@ -306,9 +406,77 @@ class IsolationCoordinator(private val context: Context) {
             state.copy(
                 liveText = "",
                 liveConfidence = conf,
-                finalizedLines = (state.finalizedLines + utterance).takeLast(12),
+                finalizedLines = (state.finalizedLines + utterance).takeLast(16),
                 activeDecoderLabel = foregroundTranscriber.activeEngineLabel
             )
+        }
+        val label = _foregroundState.value.lockedSpeakerLabel?.let { "Foreground ($it)" } ?: "Foreground Speaker"
+        appendTranscriptHistoryEntry(
+            TranscriptLogEntry(
+                utterance = utterance,
+                speakerLabel = label,
+                topicHint = "Real-time primary stream",
+                colorIndex = 0,
+                isForeground = true
+            )
+        )
+    }
+
+    private fun ingestCloudForegroundUtterance(cloudUtterance: DecodedUtterance) {
+        val recentFg = _foregroundState.value.finalizedLines.lastOrNull()?.text.orEmpty()
+        val deduped = GeminiOverlapDecoder.deduplicateOverlapPrefix(recentFg, cloudUtterance.text)
+        if (deduped.isBlank()) return
+        if (recentFg.contains(deduped, ignoreCase = true)) return
+
+        val adjusted = if (deduped == cloudUtterance.text) {
+            cloudUtterance
+        } else {
+            cloudUtterance.copy(
+                text = deduped,
+                spans = listOf(
+                    DecodedSpan(
+                        text = deduped,
+                        confidence = cloudUtterance.overallConfidence,
+                        isAiDecoded = cloudUtterance.spans.any { it.isAiDecoded }
+                    )
+                )
+            )
+        }
+
+        _foregroundState.update { state ->
+            state.copy(
+                finalizedLines = (state.finalizedLines + adjusted).takeLast(16)
+            )
+        }
+        appendTranscriptHistoryEntry(
+            TranscriptLogEntry(
+                utterance = adjusted,
+                speakerLabel = "Foreground (Gemini AI)",
+                topicHint = "Cloud multimodal decode",
+                colorIndex = 0,
+                isForeground = true
+            )
+        )
+    }
+
+    private fun appendTranscriptHistoryEntry(entry: TranscriptLogEntry) {
+        _transcriptHistory.update { current ->
+            (current + entry).takeLast(200)
+        }
+    }
+
+    fun buildPlainTextTranscriptExport(): String {
+        val entries = _transcriptHistory.value
+        if (entries.isEmpty()) return ""
+        val fmt = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault())
+        return buildString {
+            appendLine("Echelon — Multi-Conversation Audio Transcriptions")
+            appendLine("=================================================")
+            for (item in entries) {
+                val time = fmt.format(java.util.Date(item.utterance.timestampMs))
+                val conf = (item.utterance.overallConfidence * 100).toInt()
+                appendLine("[$time] ${item.speakerLabel} ($conf% conf): ${item.utterance.text}")
+            }
         }
     }
 
@@ -393,6 +561,7 @@ class IsolationCoordinator(private val context: Context) {
     fun clearConversations() {
         batchProcessor.clearAll()
         _foregroundState.update { it.copy(liveText = "", finalizedLines = emptyList()) }
+        _transcriptHistory.value = emptyList()
     }
 
     fun clearStatusBanner() {

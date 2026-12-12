@@ -1,6 +1,9 @@
 package com.echelon.isolation.ui.screens
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -26,6 +29,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Settings
@@ -40,11 +45,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,6 +63,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.echelon.isolation.model.DashboardTab
 import com.echelon.isolation.pipeline.CaptureMode
 import com.echelon.isolation.ui.EchelonViewModel
 import com.echelon.isolation.ui.components.BatchCountdownHeader
@@ -62,6 +71,7 @@ import com.echelon.isolation.ui.components.ConfidenceBreakdownSheet
 import com.echelon.isolation.ui.components.ConversationLaneCard
 import com.echelon.isolation.ui.components.ForegroundLiveCard
 import com.echelon.isolation.ui.components.PixelHardwareStatusStrip
+import com.echelon.isolation.ui.components.TranscriptFeedCard
 import com.echelon.isolation.ui.theme.AccentTeal
 import com.echelon.isolation.ui.theme.CardSurfaceElevated
 import com.echelon.isolation.ui.theme.ConfAiViolet
@@ -69,18 +79,22 @@ import com.echelon.isolation.ui.theme.ConfHighEmerald
 import com.echelon.isolation.ui.theme.HairlineBorder
 import com.echelon.isolation.ui.theme.OledTrueBlack
 import com.echelon.isolation.ui.theme.TextSecondary
+import kotlinx.coroutines.launch
 
 @Composable
 fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val uiScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
     val captureMode by viewModel.captureMode.collectAsStateWithLifecycle()
     val foregroundState by viewModel.foregroundState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val hardwareProfile by viewModel.hardwareProfile.collectAsStateWithLifecycle()
     val threads by viewModel.filteredThreads.collectAsStateWithLifecycle()
+    val transcriptEntries by viewModel.filteredTranscriptHistory.collectAsStateWithLifecycle()
     val filterMode by viewModel.filterMode.collectAsStateWithLifecycle()
     val batchProgress by viewModel.batchProgress.collectAsStateWithLifecycle()
     val secondsRemaining by viewModel.secondsUntilNextBatch.collectAsStateWithLifecycle()
@@ -110,6 +124,14 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
             PackageManager.PERMISSION_GRANTED
         if (micGranted) {
             viewModel.startLiveMic()
+        }
+    }
+
+    val wavPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importAudioFile(uri)
         }
     }
 
@@ -145,8 +167,8 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                     modifier = Modifier
                         .fillMaxWidth()
                         .border(1.dp, HairlineBorder)
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val isMicActive = captureMode == CaptureMode.LIVE_MICROPHONE
@@ -170,9 +192,9 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (isMicActive) "Stop Live Mic" else "Start Live Mic",
+                            text = if (isMicActive) "Stop Mic" else "Start Live Mic",
                             fontWeight = FontWeight.SemiBold
                         )
                     }
@@ -194,8 +216,18 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                             modifier = Modifier.size(18.dp),
                             tint = if (isSimActive) ConfAiViolet else AccentTeal
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (isSimActive) "Stop Sim" else "Simulate Crowd")
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(if (isSimActive) "Stop Sim" else "Sim Crowd")
+                    }
+
+                    IconButton(
+                        onClick = { wavPickerLauncher.launch("audio/*") }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AudioFile,
+                            contentDescription = "Import WAV audio file to transcribe",
+                            tint = AccentTeal
+                        )
                     }
                 }
             }
@@ -206,7 +238,7 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                 .fillMaxSize()
                 .padding(innerPadding),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             item(key = "top_bar") {
                 Row(
@@ -214,17 +246,18 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Echelon",
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold
                         )
                         val modeLabel = when {
-                            captureMode == CaptureMode.CROWD_SIMULATOR -> "Crowd Simulator Active"
-                            settings.geminiApiKey.isNotBlank() -> "Hybrid Gemini AI + DSP"
-                            hardwareProfile.isGeminiNanoAvailable -> "On-Device Gemini Nano + DSP"
-                            else -> "On-Device DSP Separation"
+                            captureMode == CaptureMode.CROWD_SIMULATOR -> "Crowd Simulator Transcribing"
+                            captureMode == CaptureMode.IMPORTING_FILE -> "Transcribing Imported WAV Audio…"
+                            settings.geminiApiKey.isNotBlank() -> "Hybrid Gemini AI + Speech Pipe ASR"
+                            hardwareProfile.isGeminiNanoAvailable -> "Gemini Nano v4 + Speech Pipe ASR"
+                            else -> "Pixel Zero-Conflict Speech Pipe ASR"
                         }
                         val modeColor = when {
                             captureMode == CaptureMode.CROWD_SIMULATOR -> ConfAiViolet
@@ -236,6 +269,26 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                             style = MaterialTheme.typography.labelMedium,
                             color = modeColor
                         )
+                    }
+
+                    if (transcriptEntries.isNotEmpty()) {
+                        IconButton(
+                            onClick = {
+                                val exported = viewModel.buildPlainTextTranscript()
+                                if (exported.isNotBlank()) {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Echelon Transcript", exported))
+                                    uiScope.launch {
+                                        snackbarHostState.showSnackbar("Copied ${transcriptEntries.size} transcriptions to clipboard")
+                                    }
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy all transcriptions"
+                            )
+                        }
                     }
 
                     IconButton(onClick = { viewModel.openSettings() }) {
@@ -257,6 +310,48 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                         viewModel.cycleMicDirectionPreset()
                     }
                 )
+            }
+
+            item(key = "view_tabs") {
+                TabRow(
+                    selectedTabIndex = selectedTab.ordinal,
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    contentColor = AccentTeal,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .border(1.dp, HairlineBorder, RoundedCornerShape(14.dp))
+                ) {
+                    DashboardTab.entries.forEach { tab ->
+                        val title = when (tab) {
+                            DashboardTab.TRANSCRIPTS -> {
+                                if (transcriptEntries.isNotEmpty()) {
+                                    "All Transcriptions (${transcriptEntries.size})"
+                                } else {
+                                    "All Transcriptions"
+                                }
+                            }
+                            DashboardTab.LANES -> {
+                                if (threads.isNotEmpty()) {
+                                    "Speaker Lanes (${threads.size})"
+                                } else {
+                                    "Speaker Lanes"
+                                }
+                            }
+                        }
+                        Tab(
+                            selected = selectedTab == tab,
+                            onClick = { viewModel.selectTab(tab) },
+                            text = {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (selectedTab == tab) FontWeight.Bold else FontWeight.Medium
+                                )
+                            }
+                        )
+                    }
+                }
             }
 
             item(key = "foreground_card") {
@@ -284,51 +379,44 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                 )
             }
 
-            if (threads.isEmpty()) {
-                item(key = "empty_threads") {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .background(CardSurfaceElevated)
-                            .border(1.dp, HairlineBorder, RoundedCornerShape(16.dp))
-                            .padding(18.dp)
-                    ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = if (captureMode == CaptureMode.STOPPED) {
-                                    "Quiet Dashboard Ready"
-                                } else {
-                                    "Separating Background Voices…"
-                                },
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                text = if (captureMode == CaptureMode.STOPPED) {
-                                    "Press Start Live Mic in a noisy room or tap Simulate Crowd to test overlapping multi-speaker isolation with confidence scores and ✦AI contextual reconstruction."
-                                } else {
-                                    "First background conversation lane will appear when the ${effectiveIntervalSec}s interval completes."
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TextSecondary
-                            )
-                        }
+            if (selectedTab == DashboardTab.TRANSCRIPTS) {
+                if (transcriptEntries.isEmpty()) {
+                    item(key = "empty_transcripts") {
+                        EmptyTranscriptionCard(captureMode = captureMode, effectiveIntervalSec = effectiveIntervalSec)
+                    }
+                } else {
+                    items(
+                        items = transcriptEntries,
+                        key = { it.utterance.id }
+                    ) { entry ->
+                        TranscriptFeedCard(
+                            entry = entry,
+                            isPlaying = playingUtteranceId == entry.utterance.id,
+                            onPlayClip = { viewModel.playStem(entry.utterance) },
+                            onOpenBreakdown = { viewModel.openConfidenceBreakdownFromEntry(entry) }
+                        )
                     }
                 }
             } else {
-                items(
-                    items = threads,
-                    key = { it.speakerId }
-                ) { thread ->
-                    ConversationLaneCard(
-                        thread = thread,
-                        playingUtteranceId = playingUtteranceId,
-                        calmMode = settings.calmMode,
-                        onPromoteToForeground = { viewModel.promoteThreadToForeground(thread.speakerId) },
-                        onToggleMute = { viewModel.toggleThreadMute(thread.speakerId) },
-                        onPlayUtterance = { utt -> viewModel.playStem(utt) },
-                        onOpenUtteranceBreakdown = { utt -> viewModel.openConfidenceBreakdown(thread, utt) }
-                    )
+                if (threads.isEmpty()) {
+                    item(key = "empty_threads") {
+                        EmptyTranscriptionCard(captureMode = captureMode, effectiveIntervalSec = effectiveIntervalSec)
+                    }
+                } else {
+                    items(
+                        items = threads,
+                        key = { it.speakerId }
+                    ) { thread ->
+                        ConversationLaneCard(
+                            thread = thread,
+                            playingUtteranceId = playingUtteranceId,
+                            calmMode = settings.calmMode,
+                            onPromoteToForeground = { viewModel.promoteThreadToForeground(thread.speakerId) },
+                            onToggleMute = { viewModel.toggleThreadMute(thread.speakerId) },
+                            onPlayUtterance = { utt -> viewModel.playStem(utt) },
+                            onOpenUtteranceBreakdown = { utt -> viewModel.openConfidenceBreakdown(thread, utt) }
+                        )
+                    }
                 }
             }
 
@@ -358,5 +446,43 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
             onVerifyKey = { viewModel.verifyGeminiKey(it) },
             onDismiss = { viewModel.closeSettings() }
         )
+    }
+}
+
+@Composable
+private fun EmptyTranscriptionCard(
+    captureMode: CaptureMode,
+    effectiveIntervalSec: Int
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(CardSurfaceElevated)
+            .border(1.dp, HairlineBorder, RoundedCornerShape(16.dp))
+            .padding(18.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = when (captureMode) {
+                    CaptureMode.STOPPED -> "Ready to Transcribe Audio"
+                    CaptureMode.IMPORTING_FILE -> "Separating & Transcribing Audio File…"
+                    else -> "Listening & Transcribing Speech…"
+                },
+                style = MaterialTheme.typography.titleMedium
+            )
+            Text(
+                text = when (captureMode) {
+                    CaptureMode.STOPPED ->
+                        "Tap Start Live Mic to transcribe live foreground & surrounding conversations, tap Sim Crowd for a live multi-speaker demo, or tap the audio file icon to transcribe a .WAV recording."
+                    CaptureMode.IMPORTING_FILE ->
+                        "Separating voices and running speech-to-text across each speaker stem…"
+                    else ->
+                        "Live foreground words appear in the top card immediately, and separated background transcriptions post every ${effectiveIntervalSec}s."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary
+            )
+        }
     }
 }

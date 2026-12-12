@@ -15,11 +15,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.VolumeOff
-import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -38,6 +38,7 @@ import com.echelon.isolation.model.DecodedUtterance
 import com.echelon.isolation.model.OverlapSeverity
 import com.echelon.isolation.ui.theme.AccentTeal
 import com.echelon.isolation.ui.theme.CardSurfaceElevated
+import com.echelon.isolation.ui.theme.ConfAiViolet
 import com.echelon.isolation.ui.theme.HairlineBorder
 import com.echelon.isolation.ui.theme.LanePalette
 import com.echelon.isolation.ui.theme.TextMuted
@@ -58,8 +59,7 @@ fun ConversationLaneCard(
     val haptics = LocalHapticFeedback.current
     val laneColor = LanePalette[thread.colorIndex % LanePalette.size]
     val shape = RoundedCornerShape(18.dp)
-    val autoDimmed = calmMode && thread.averageConfidence < 0.45f && !thread.isPinnedToForeground
-    val isCollapsed = thread.isMuted || autoDimmed
+    val lowConfidenceNotice = calmMode && thread.averageConfidence < 0.45f && !thread.isPinnedToForeground
 
     Surface(
         modifier = modifier
@@ -149,7 +149,11 @@ fun ConversationLaneCard(
 
                 IconButton(onClick = onToggleMute) {
                     Icon(
-                        imageVector = if (thread.isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                        imageVector = if (thread.isMuted) {
+                            Icons.AutoMirrored.Rounded.VolumeOff
+                        } else {
+                            Icons.AutoMirrored.Rounded.VolumeUp
+                        },
                         contentDescription = if (thread.isMuted) "Unmute lane" else "Mute lane",
                         tint = if (thread.isMuted) TextMuted else TextSecondary,
                         modifier = Modifier.size(20.dp)
@@ -157,21 +161,29 @@ fun ConversationLaneCard(
                 }
             }
 
-            if (isCollapsed) {
+            if (thread.isMuted) {
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = if (thread.isMuted) {
-                        "Lane muted • Tap speaker icon to expand"
-                    } else {
-                        "Low-confidence lane quieted by Calm Mode (tap audio or focus to inspect)"
-                    },
+                    text = "Lane muted (${thread.utterances.size} transcription(s)) • Tap to show text",
                     style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted
+                    color = TextMuted,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleMute() }
+                        .padding(vertical = 4.dp)
                 )
             } else {
+                if (lowConfidenceNotice) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Heavy overlap detected — lower-confidence words highlighted below",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ConfAiViolet
+                    )
+                }
                 Spacer(modifier = Modifier.height(10.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    thread.utterances.takeLast(3).forEach { utterance ->
+                    thread.utterances.takeLast(6).forEach { utterance ->
                         val isPlaying = playingUtteranceId == utterance.id
                         val uttColor = confidenceColor(
                             utterance.overallConfidence,

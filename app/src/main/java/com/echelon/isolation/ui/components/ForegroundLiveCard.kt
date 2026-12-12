@@ -147,25 +147,43 @@ fun ForegroundLiveCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            val recentLines = state.finalizedLines.takeLast(2)
+            val recentLines = state.finalizedLines.takeLast(5)
             if (recentLines.isEmpty() && state.liveText.isBlank()) {
                 Text(
                     text = if (isActive) {
-                        "Listening to foreground speech… competing voices are being attenuated in real time."
+                        "Listening for foreground speech… words appear here live as you or the person facing you speaks."
                     } else {
-                        "Tap Start Live Mic or Simulate Crowd below to isolate the primary voice in real time while batching background conversations."
+                        "Tap Start Live Mic, Simulate Crowd, or Import WAV below to isolate and transcribe simultaneous conversations."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
             } else {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     recentLines.forEach { line ->
-                        Text(
-                            text = line.text,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TextSecondary
-                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CardSurfaceElevated)
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            ConfidenceTextRenderer(
+                                spans = line.spans,
+                                fallbackText = line.text,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            val linePct = (line.overallConfidence * 100).toInt().coerceIn(5, 99)
+                            Text(
+                                text = "$linePct%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = confidenceColor(line.overallConfidence),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                     if (state.liveText.isNotBlank()) {
                         Text(

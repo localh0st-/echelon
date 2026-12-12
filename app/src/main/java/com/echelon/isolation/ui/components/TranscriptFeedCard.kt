@@ -1,0 +1,186 @@
+package com.echelon.isolation.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.echelon.isolation.model.DecoderSource
+import com.echelon.isolation.model.OverlapSeverity
+import com.echelon.isolation.model.TranscriptLogEntry
+import com.echelon.isolation.ui.theme.AccentTeal
+import com.echelon.isolation.ui.theme.HairlineBorder
+import com.echelon.isolation.ui.theme.LanePalette
+import com.echelon.isolation.ui.theme.TextMuted
+import com.echelon.isolation.ui.theme.TextSecondary
+import com.echelon.isolation.ui.theme.confidenceColor
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun TranscriptFeedCard(
+    entry: TranscriptLogEntry,
+    isPlaying: Boolean,
+    onPlayClip: () -> Unit,
+    onOpenBreakdown: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val utterance = entry.utterance
+    val accent = if (entry.isForeground) {
+        AccentTeal
+    } else {
+        LanePalette[entry.colorIndex % LanePalette.size]
+    }
+    val confColor = confidenceColor(
+        utterance.overallConfidence,
+        utterance.spans.any { it.isAiDecoded }
+    )
+    val timeStr = remember(utterance.timestampMs) {
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(utterance.timestampMs))
+    }
+    val shape = RoundedCornerShape(16.dp)
+
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, HairlineBorder, shape)
+            .clickable { onOpenBreakdown() },
+        shape = shape,
+        color = MaterialTheme.colorScheme.surface
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .height(42.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(accent)
+            )
+            Spacer(modifier = Modifier.width(11.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = entry.speakerLabel,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = accent,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = timeStr,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted
+                        )
+                    }
+
+                    val pct = (utterance.overallConfidence * 100).toInt().coerceIn(5, 99)
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(confColor.copy(alpha = 0.16f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "$pct% conf",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = confColor,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                ConfidenceTextRenderer(
+                    spans = utterance.spans,
+                    fallbackText = utterance.text
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                val decoderShort = when (utterance.decoderSource) {
+                    DecoderSource.GEMINI_CLOUD_AI -> "Gemini Cloud AI"
+                    DecoderSource.GEMINI_NANO_TENSOR -> "Gemini Nano v4"
+                    DecoderSource.ON_DEVICE_LIVE -> "Speech Pipe ASR"
+                    DecoderSource.OFFLINE_DSP -> "Simulator / DSP"
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = decoderShort,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextSecondary
+                    )
+                    if (utterance.overlapSeverity != OverlapSeverity.NONE) {
+                        Text(
+                            text = "• Overlap: ${utterance.overlapSeverity.name.lowercase()}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                    }
+                    Text(
+                        text = "• SNR ${utterance.snrDb.toInt()} dB",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextMuted
+                    )
+                }
+            }
+
+            if (!utterance.isolatedWavPath.isNullOrBlank()) {
+                Spacer(modifier = Modifier.width(6.dp))
+                IconButton(
+                    onClick = onPlayClip,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) "Stop isolated audio" else "Play isolated audio",
+                        tint = if (isPlaying) AccentTeal else accent
+                    )
+                }
+            }
+        }
+    }
+}
