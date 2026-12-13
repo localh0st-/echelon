@@ -1,9 +1,13 @@
 package com.echelon.isolation.pipeline
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
 import com.echelon.isolation.ai.ApiUsageTracker
 import com.echelon.isolation.ai.GeminiNanoSpeechEngine
 import com.echelon.isolation.ai.GeminiOverlapDecoder
@@ -39,6 +43,7 @@ import com.echelon.isolation.model.StreamRole
 import com.echelon.isolation.model.TranscriptLogEntry
 import com.echelon.isolation.security.SecurePreferences
 import com.echelon.isolation.service.AudioIsolationService
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,7 +65,11 @@ enum class CaptureMode {
 
 class IsolationCoordinator(private val context: Context) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val coroutineExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e("Echelon", "Background coroutine error", throwable)
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + coroutineExceptionHandler)
 
     private val securePrefs = SecurePreferences(context)
     val apiUsageTracker = ApiUsageTracker(context)
@@ -157,9 +166,13 @@ class IsolationCoordinator(private val context: Context) {
     @Volatile
     private var lastTelemetryEmitMs: Long = 0L
 
+    @Volatile
+    private var isForegroundServiceActive: Boolean = false
+
     init {
         scope.launch {
-            nanoSpeechEngine.initializeAndWarmup()
+            runCatching { nanoSpeechEngine.initializeAndWarmup() }
+                .onFailure { Log.w("Echelon", "Gemini Nano warmup skipped", it) }
             _hardwareProfile.value = refreshHardwareProfileSnapshot()
         }
         scope.launch {
@@ -186,15 +199,40 @@ class IsolationCoordinator(private val context: Context) {
 
     fun startLiveMicrophone() {
         stopCapture()
+        val hasMicPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMicPerm) {
+            _statusBannerMessage.value = "Microphone permission is required to capture live audio."
+            return
+        }
+
         foregroundIsolator.reset()
         liveAncCanceller.reset()
         voicePeelCanceller.reset()
         _captureMode.value = CaptureMode.LIVE_MICROPHONE
         _statusBannerMessage.value = null
 
+        val currentSettings = _settings.value
+        val micStarted = singleMicEngine.start(
+            scope = scope,
+            preferUnprocessed = currentSettings.preferUnprocessedAudio,
+            micDirectionPreset = currentSettings.micDirectionPreset,
+            isForegroundLocked = _foregroundState.value.isVoiceLocked,
+            onHopCaptured = { hop -> onIncomingAudioHop(hop) },
+            onError = { err ->
+                _statusBannerMessage.value = err
+                stopCapture()
+            }
+        )
+        if (!micStarted) {
+            _captureMode.value = CaptureMode.STOPPED
+            return
+        }
+
         startForegroundServiceSafe()
 
-        val currentSettings = _settings.value
         foregroundTranscriber.start(
             scope = scope,
             useGeminiNano = currentSettings.useGeminiNanoOnDevice,
@@ -204,18 +242,6 @@ class IsolationCoordinator(private val context: Context) {
             },
             onFinalText = { text, spans, asrConf ->
                 appendFinalizedForegroundLine(text, spans, asrConf)
-            }
-        )
-
-        singleMicEngine.start(
-            scope = scope,
-            preferUnprocessed = currentSettings.preferUnprocessedAudio,
-            micDirectionPreset = currentSettings.micDirectionPreset,
-            isForegroundLocked = _foregroundState.value.isVoiceLocked,
-            onHopCaptured = { hop -> onIncomingAudioHop(hop) },
-            onError = { err ->
-                _statusBannerMessage.value = err
-                stopCapture()
             }
         )
 
@@ -759,6 +785,15 @@ class IsolationCoordinator(private val context: Context) {
     }
 
     fun stopCapture() {
+        stopCaptureInternal(stopService = true)
+    }
+
+    fun stopCaptureFromService() {
+        isForegroundServiceActive = false
+        stopCaptureInternal(stopService = false)
+    }
+
+    private fun stopCaptureInternal(stopService: Boolean) {
         singleMicEngine.stop()
         simulator.stop()
         foregroundTranscriber.stop()
@@ -772,7 +807,9 @@ class IsolationCoordinator(private val context: Context) {
                 activeDecoderLabel = "Standby"
             )
         }
-        stopForegroundServiceSafe()
+        if (stopService) {
+            stopForegroundServiceSafe()
+        }
     }
 
     private fun startForegroundServiceSafe() {
@@ -785,13 +822,17 @@ class IsolationCoordinator(private val context: Context) {
             } else {
                 context.startService(intent)
             }
+            isForegroundServiceActive = true
+        }.onFailure {
+            isForegroundServiceActive = false
+            Log.w("Echelon", "Foreground service launch failed", it)
         }
     }
 
     private fun stopForegroundServiceSafe() {
-        val intent = Intent(context, AudioIsolationService::class.java).apply {
-            action = AudioIsolationService.ACTION_STOP
-        }
+        if (!isForegroundServiceActive) return
+        isForegroundServiceActive = false
+        val intent = Intent(context, AudioIsolationService::class.java)
         runCatching { context.stopService(intent) }
     }
 

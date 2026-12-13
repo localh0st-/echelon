@@ -210,7 +210,8 @@ fun SettingsBottomSheet(
                 }
 
                 if (settings.apiDailyRequestLimit > 0) {
-                    val ratio = (apiUsage.todayRequests.toFloat() / settings.apiDailyRequestLimit.toFloat()).coerceIn(0f, 1f)
+                    val rawRatio = apiUsage.todayRequests.toFloat() / settings.apiDailyRequestLimit.toFloat()
+                    val ratio = if (rawRatio.isFinite()) rawRatio.coerceIn(0f, 1f) else 0f
                     LinearProgressIndicator(
                         progress = { if (apiUsage.isBillingQuotaExhausted) 1f else ratio },
                         modifier = Modifier
@@ -316,7 +317,7 @@ fun SettingsBottomSheet(
                     style = MaterialTheme.typography.labelMedium
                 )
                 Slider(
-                    value = settings.apiMaxRpm.toFloat(),
+                    value = settings.apiMaxRpm.toFloat().coerceIn(0f, 40f),
                     onValueChange = { onUpdateSettings(settings.copy(apiMaxRpm = it.toInt())) },
                     valueRange = 0f..40f
                 )
@@ -328,7 +329,7 @@ fun SettingsBottomSheet(
                     style = MaterialTheme.typography.labelMedium
                 )
                 Slider(
-                    value = settings.apiDailyRequestLimit.toFloat().coerceAtMost(2000f),
+                    value = settings.apiDailyRequestLimit.toFloat().coerceIn(0f, 2000f),
                     onValueChange = {
                         val snapped = ((it.toInt() + 25) / 50) * 50
                         onUpdateSettings(settings.copy(apiDailyRequestLimit = snapped))
@@ -338,12 +339,13 @@ fun SettingsBottomSheet(
             }
 
             Column {
+                val safeBudget = settings.apiDailyBudgetUsd.takeIf { it.isFinite() }?.coerceIn(0f, 10f) ?: 0f
                 Text(
-                    text = "Daily Spend Cap (Est. Paid USD): ${if (settings.apiDailyBudgetUsd <= 0f) "Unlimited" else ApiUsageTracker.formatUsd(settings.apiDailyBudgetUsd.toDouble())}",
+                    text = "Daily Spend Cap (Est. Paid USD): ${if (safeBudget <= 0f) "Unlimited" else ApiUsageTracker.formatUsd(safeBudget.toDouble())}",
                     style = MaterialTheme.typography.labelMedium
                 )
                 Slider(
-                    value = settings.apiDailyBudgetUsd.coerceIn(0f, 10f),
+                    value = safeBudget,
                     onValueChange = {
                         val rounded = (kotlin.math.round(it * 4f) / 4f)
                         onUpdateSettings(settings.copy(apiDailyBudgetUsd = rounded))
@@ -483,12 +485,13 @@ fun SettingsBottomSheet(
             }
 
             Column {
+                val safeMinConf = settings.minConfidenceFilter.takeIf { it.isFinite() }?.coerceIn(0f, 0.85f) ?: 0f
                 Text(
-                    text = "Minimum Conversation Confidence: ${(settings.minConfidenceFilter * 100).toInt()}%",
+                    text = "Minimum Conversation Confidence: ${(safeMinConf * 100).toInt()}%",
                     style = MaterialTheme.typography.labelMedium
                 )
                 Slider(
-                    value = settings.minConfidenceFilter,
+                    value = safeMinConf,
                     onValueChange = { onUpdateSettings(settings.copy(minConfidenceFilter = it)) },
                     valueRange = 0f..0.85f
                 )

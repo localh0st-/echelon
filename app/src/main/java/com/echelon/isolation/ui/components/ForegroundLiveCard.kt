@@ -133,7 +133,8 @@ fun ForegroundLiveCard(
 
             if (isActive) {
                 Spacer(modifier = Modifier.height(10.dp))
-                val normalizedLevel = ((state.levelDb + 58f) / 52f).coerceIn(0.03f, 1f)
+                val safeLevelDb = if (state.levelDb.isFinite()) state.levelDb else -58f
+                val normalizedLevel = ((safeLevelDb + 58f) / 52f).coerceIn(0.03f, 1f)
                 LinearProgressIndicator(
                     progress = { normalizedLevel },
                     modifier = Modifier

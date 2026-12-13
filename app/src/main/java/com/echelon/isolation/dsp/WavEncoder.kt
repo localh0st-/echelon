@@ -81,16 +81,21 @@ object WavEncoder {
         while (buf.remaining() >= 8) {
             val subId = ByteArray(4).also { buf.get(it) }.toString(Charsets.US_ASCII)
             val subSize = buf.int
+            if (subSize < 0) break
             when (subId) {
                 "fmt " -> {
+                    if (buf.remaining() < 16 || subSize < 16) break
                     buf.short // format
-                    channels = buf.short.toInt()
+                    channels = buf.short.toInt().coerceAtLeast(1)
                     buf.int // sample rate
                     buf.int // byte rate
                     buf.short // block align
                     bitsPerSample = buf.short.toInt()
                     val extra = subSize - 16
-                    if (extra > 0 && buf.remaining() >= extra) {
+                    val paddedExtra = if ((subSize and 1) == 1 && extra < Int.MAX_VALUE) extra + 1 else extra
+                    if (paddedExtra > 0 && buf.remaining() >= paddedExtra) {
+                        buf.position(buf.position() + paddedExtra)
+                    } else if (extra > 0 && buf.remaining() >= extra) {
                         buf.position(buf.position() + extra)
                     }
                 }
@@ -116,7 +121,12 @@ object WavEncoder {
                     }
                 }
                 else -> {
-                    val skip = minOf(subSize, buf.remaining())
+                    val skipBytes = if ((subSize and 1) == 1 && subSize < Int.MAX_VALUE) {
+                        subSize + 1
+                    } else {
+                        subSize
+                    }
+                    val skip = minOf(skipBytes, buf.remaining())
                     buf.position(buf.position() + skip)
                 }
             }

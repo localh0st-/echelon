@@ -35,7 +35,7 @@ class SingleMicCaptureEngine(
         isForegroundLocked: Boolean,
         onHopCaptured: (ShortArray) -> Unit,
         onError: (String) -> Unit
-    ) {
+    ): Boolean {
         stop()
 
         val minBuf = AudioRecord.getMinBufferSize(
@@ -64,13 +64,13 @@ class SingleMicCaptureEngine(
                 chosenSource = source
                 break
             } else {
-                attempt?.release()
+                runCatching { attempt?.release() }
             }
         }
 
         if (createdRecord == null) {
             onError("Unable to initialize single-microphone AudioRecord on this device.")
-            return
+            return false
         }
 
         activeAudioSourceName = when (chosenSource) {
@@ -140,6 +140,7 @@ class SingleMicCaptureEngine(
                 activeAudioSourceName = "Standby"
             }
         }
+        return true
     }
 
     fun updateMicDirection(preset: MicDirectionPreset, isForegroundLocked: Boolean) {

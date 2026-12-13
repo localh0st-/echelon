@@ -56,8 +56,9 @@ fun BatchCountdownHeader(
                 modifier = Modifier.weight(1f)
             ) {
                 if (captureMode != CaptureMode.STOPPED) {
+                    val safeProgress = if (batchProgress.isFinite()) batchProgress.coerceIn(0f, 1f) else 0f
                     CircularProgressIndicator(
-                        progress = { batchProgress.coerceIn(0f, 1f) },
+                        progress = { safeProgress },
                         modifier = Modifier.size(22.dp),
                         color = AccentTeal,
                         trackColor = CardSurfaceElevated,

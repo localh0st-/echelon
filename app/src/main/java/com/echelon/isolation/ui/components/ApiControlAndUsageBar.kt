@@ -124,12 +124,14 @@ fun ApiControlAndUsageBar(
     }
 
     val rpdRatio = if (settings.apiDailyRequestLimit > 0) {
-        (usage.todayRequests.toFloat() / settings.apiDailyRequestLimit.toFloat()).coerceIn(0f, 1f)
+        val raw = usage.todayRequests.toFloat() / settings.apiDailyRequestLimit.toFloat()
+        if (raw.isFinite()) raw.coerceIn(0f, 1f) else 0f
     } else 0f
-    val budgetRatio = if (settings.apiDailyBudgetUsd > 0f) {
-        (usage.todayEstimatedCostUsd / settings.apiDailyBudgetUsd.toDouble()).toFloat().coerceIn(0f, 1f)
+    val budgetRatio = if (settings.apiDailyBudgetUsd > 0f && settings.apiDailyBudgetUsd.isFinite()) {
+        val raw = (usage.todayEstimatedCostUsd / settings.apiDailyBudgetUsd.toDouble()).toFloat()
+        if (raw.isFinite()) raw.coerceIn(0f, 1f) else 0f
     } else 0f
-    val maxQuotaRatio = maxOf(rpdRatio, budgetRatio)
+    val maxQuotaRatio = maxOf(rpdRatio, budgetRatio).takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: 0f
 
     Column(
         modifier = Modifier

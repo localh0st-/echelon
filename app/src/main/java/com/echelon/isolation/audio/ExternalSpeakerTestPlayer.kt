@@ -35,14 +35,14 @@ class ExternalSpeakerTestPlayer(
 ) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
-    private val _state = MutableStateFlow(refreshDeviceState(isPlaying = false))
+    private val _state = MutableStateFlow(computeDeviceState(isPlaying = false))
     val state: StateFlow<ExternalSpeakerState> = _state.asStateFlow()
 
     private var playJob: Job? = null
 
-    fun refreshDeviceState(isPlaying: Boolean = _state.value.isPlaying): ExternalSpeakerState {
+    private fun computeDeviceState(isPlaying: Boolean): ExternalSpeakerState {
         val device = findPreferredExternalSpeaker()
-        val updated = if (device != null) {
+        return if (device != null) {
             ExternalSpeakerState(
                 isPlaying = isPlaying,
                 targetDeviceLabel = device.productName?.toString()?.takeIf { it.isNotBlank() }
@@ -56,6 +56,10 @@ class ExternalSpeakerTestPlayer(
                 isExternalSpeakerDetected = false
             )
         }
+    }
+
+    fun refreshDeviceState(isPlaying: Boolean = _state.value.isPlaying): ExternalSpeakerState {
+        val updated = computeDeviceState(isPlaying)
         _state.value = updated
         return updated
     }

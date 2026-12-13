@@ -1,13 +1,18 @@
-# Installing & Using Echelon v0.5.0 (Pre-Release) on Google Pixel 11 Pro
+# Installing & Using Echelon v0.5.1 (Pre-Release) on Google Pixel 11 Pro
 
-> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> **`v0.5.0`** API usage metering, default-off Cloud API toggle, billing/quota guardrails & in-app Field Guide). `1.0.0` is reserved for the final release.
+> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> **`v0.5.1`** startup crash hotfix & runtime stability hardening). `1.0.0` is reserved for the final release.
 
 ## 1. Installing / Updating the APK
-1. Download **`Echelon-v0.5.0-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
-2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 6`, installs cleanly over any previous build).
+1. Download **`Echelon-v0.5.1-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
+2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 7`, installs cleanly over any previous build).
 3. Open **Echelon** and grant **Microphone** permission when tapping **Start Live Mic**.
 
-## 2. What's New in `v0.5.0-pixel11pro`
+## 2. What's Fixed in `v0.5.1-pixel11pro`
+- **Startup Crash Hotfix**: Fixed a deterministic `NullPointerException` during `ExternalSpeakerTestPlayer` initialization (`_state` accessed before property initialization inside `EchelonApp.onCreate()`).
+- **Android 14/15/16 Foreground Service & Live Mic Hardening**: Ensures `RECORD_AUDIO` permission and `AudioRecord` initialization succeed before launching `AudioIsolationService`, wraps `startForeground` / notification stop in exception-safe guards, and attaches a `CoroutineExceptionHandler` to the background pipeline scope.
+- **UI, Recognizer, Translator & WAV Hardening**: Guarded `SpeechRecognizer` creation, `TranslationManager` callbacks, `SecurePreferences` reads/writes, finite float bounds on Compose progress bars and sliders, duplicate `LazyColumn` keys, and odd-byte RIFF padding in `WavEncoder`.
+
+## 3. Highlights from `v0.5.0-pixel11pro`
 - **Cloud API Disabled by Default + 1-Tap Dashboard Toggle**:
   - Echelon starts with **Cloud Gemini API OFF** so zero cloud API calls happen unexpectedly.
   - Flip the **Cloud API** switch directly on the main dashboard bar (or in Settings) to enable/pause Cloud AI at any time while keeping your Titan M3 StrongBox-encrypted key safely stored.
@@ -21,13 +26,13 @@
 - **In-App Field Guide (`?` Icon)**:
   - Tap the **`?` icon** in the top bar (or **Open Field Guide** in Settings) for a calm, filterable reference explaining every icon, confidence badge (`XX% conv`, `XX% words`, `✦AI`), acoustic level, quota guardrail, and setting.
 
-## 3. Highlights from `v0.4.0`
+## 4. Highlights from `v0.4.0`
 - **Dual Confidence Ratings**: Primary **Conversation Confidence (`XX% conv`)** + **Word Confidence (`XX% words`)** + `✦AI` reconstructed words.
 - **Honest Non-Spatial Single-Mic Labels**: Vocal register, topic, and signal level (`Dominant`, `Mid-level`, `Faint`) instead of speculative room coordinates.
 - **Gemini 4 (`Hydrogen`, `Neon`, `Carbon`) & Custom Models**: Quick chips + custom model ID input in Settings.
 - **External Speaker Real-World Test & Standalone WAV Samples**: Top-bar **Speaker** button streams a bundled overlapping-speech + café music WAV to a paired Bluetooth/USB speaker, plus 3 standalone WAV tracks in the Drive **`Test Audio Samples/`** subfolder.
 
-## 4. Core Capabilities (from `v0.1.0`–`v0.3.0`)
+## 5. Core Capabilities (from `v0.1.0`–`v0.3.0`)
 - **Post-Hoc Song Lookup & Inverse Wave Subtraction**: 24-second circular raw PCM buffer + Gemini Audio ID + free Apple iTunes preview lookup + two-pass NLMS room-impulse inverse wave cancellation (`Identify Song & Re-Clean`).
 - **ANC-Style Blind Anti-Phase Fallback**: Automatic delayed-reference NLMS Adaptive Line Enhancer (`AncFallbackCanceller`) whenever a song match fails or is unavailable.
 - **Time-Domain Voice Peeling**: Subtracts phase-matched foreground speech from the background buffer (`VoicePeelCanceller`).

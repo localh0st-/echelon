@@ -130,15 +130,23 @@ class PlatformPcmSpeechTranscriber(
             destroyStreamRecognizerOnMain()
 
             val useOnDeviceNow = preferOnDevice &&
-                SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+                runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
 
-            val recognizer = if (useOnDeviceNow) {
-                activeLabel = "Pixel On-Device ASR (Isolated Pipe)"
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
-            } else if (SpeechRecognizer.isRecognitionAvailable(context)) {
-                activeLabel = "Google Speech ASR (Isolated Pipe)"
-                SpeechRecognizer.createSpeechRecognizer(context)
-            } else {
+            val recognizer = when {
+                useOnDeviceNow -> runCatching {
+                    SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+                }.getOrNull()?.also {
+                    activeLabel = "Pixel On-Device ASR (Isolated Pipe)"
+                }
+                runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false) -> runCatching {
+                    SpeechRecognizer.createSpeechRecognizer(context)
+                }.getOrNull()?.also {
+                    activeLabel = "Google Speech ASR (Isolated Pipe)"
+                }
+                else -> null
+            }
+
+            if (recognizer == null) {
                 activeLabel = "Speech Service Unavailable"
                 runCatching { readPfd.close() }
                 return@post
@@ -241,10 +249,11 @@ class PlatformPcmSpeechTranscriber(
         onFinal: (text: String, spans: List<DecodedSpan>, confidence: Float?) -> Unit
     ) {
         mainHandler.post {
-            if (!streamingActive || !SpeechRecognizer.isRecognitionAvailable(context)) return@post
+            val available = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+            if (!streamingActive || !available) return@post
             destroyStreamRecognizerOnMain()
+            val recognizer = runCatching { SpeechRecognizer.createSpeechRecognizer(context) }.getOrNull() ?: return@post
             activeLabel = "System Speech ASR"
-            val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
             streamRecognizer = recognizer
 
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -302,12 +311,15 @@ class PlatformPcmSpeechTranscriber(
         if (pcmSamples.size < sampleRate / 4) return null
 
         return batchMutex.withLock {
-            val firstTryOffline = preferOnDevice && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
+            val firstTryOffline = preferOnDevice &&
+                runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
             val primary = runSingleStemAttempt(pcmSamples, useOnDevice = firstTryOffline)
             if (primary != null && primary.text.isNotBlank()) {
                 return@withLock primary
             }
-            if (firstTryOffline && SpeechRecognizer.isRecognitionAvailable(context)) {
+            val recognitionAvailable =
+                runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
+            if (firstTryOffline && recognitionAvailable) {
                 return@withLock runSingleStemAttempt(pcmSamples, useOnDevice = false)
             }
             null

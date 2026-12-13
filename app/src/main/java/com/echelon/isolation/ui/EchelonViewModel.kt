@@ -89,7 +89,7 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
                     if (!adjusted.isMuted || adjusted.isPinnedToForeground) adjusted else null
                 }
             }
-        }
+        }.distinctBy { it.speakerId }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     val filteredTranscriptHistory: StateFlow<List<TranscriptLogEntry>> = combine(
@@ -106,7 +106,7 @@ class EchelonViewModel(application: Application) : AndroidViewModel(application)
                 ThreadFilterMode.FOCUSED -> entry.isForeground || entry.utterance.conversationConfidence >= 0.55f
             }
             passesMin && passesMode
-        }.asReversed()
+        }.asReversed().distinctBy { it.utterance.id }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
 
     fun selectTab(tab: DashboardTab) {

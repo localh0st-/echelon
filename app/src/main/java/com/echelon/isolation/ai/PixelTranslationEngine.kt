@@ -112,13 +112,23 @@ class PixelTranslationEngine(
                     .setTranslationRequestValues(listOf(TranslationRequestValue.forText(text)))
                     .build()
 
-                translator.translate(req, null, executor) { response ->
-                    if (response.translationStatus == TranslationResponse.TRANSLATION_STATUS_SUCCESS) {
-                        val value = response.translationResponseValues.get(0)
-                        respDeferred.complete(value?.text?.toString()?.trim())
-                    } else {
-                        respDeferred.complete(null)
+                runCatching {
+                    translator.translate(req, null, executor) { response ->
+                        val translated = runCatching {
+                            if (response.translationStatus == TranslationResponse.TRANSLATION_STATUS_SUCCESS &&
+                                response.translationResponseValues.size() > 0
+                            ) {
+                                response.translationResponseValues.get(0)?.text?.toString()?.trim()
+                            } else {
+                                null
+                            }
+                        }.getOrNull()
+                        if (!respDeferred.isCompleted) {
+                            respDeferred.complete(translated)
+                        }
                     }
+                }.onFailure {
+                    if (!respDeferred.isCompleted) respDeferred.complete(null)
                 }
                 respDeferred.await()
             } finally {

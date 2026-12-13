@@ -19,22 +19,27 @@ class SecurePreferences(private val context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun loadSettings(): AppSettings {
+    fun loadSettings(): AppSettings = runCatching {
         val decryptedKey = decryptApiKey(prefs.getString(KEY_API_CIPHERTEXT, null))
         val presetName = prefs.getString(KEY_MIC_DIRECTION, MicDirectionPreset.AWAY_FACING_CROWD.name)
         val preset = runCatching { MicDirectionPreset.valueOf(presetName ?: "") }
             .getOrDefault(MicDirectionPreset.AWAY_FACING_CROWD)
 
-        return AppSettings(
+        val rawBudget = prefs.getFloat(KEY_API_DAILY_BUDGET, 1.00f)
+        val safeBudget = if (rawBudget.isFinite()) rawBudget.coerceIn(0f, 100f) else 1.00f
+        val rawMinConf = prefs.getFloat(KEY_MIN_CONFIDENCE, 0.0f)
+        val safeMinConf = if (rawMinConf.isFinite()) rawMinConf.coerceIn(0f, 0.85f) else 0.0f
+
+        AppSettings(
             geminiApiKey = decryptedKey,
             cloudAiEnabled = prefs.getBoolean(KEY_CLOUD_AI_ENABLED, false),
             geminiModel = prefs.getString(KEY_MODEL, "auto") ?: "auto",
             apiMaxRpm = prefs.getInt(KEY_API_MAX_RPM, 10).coerceIn(0, 120),
             apiDailyRequestLimit = prefs.getInt(KEY_API_DAILY_LIMIT, 250).coerceIn(0, 50_000),
-            apiDailyBudgetUsd = prefs.getFloat(KEY_API_DAILY_BUDGET, 1.00f).coerceIn(0f, 100f),
+            apiDailyBudgetUsd = safeBudget,
             apiAutoFallbackOnQuota = prefs.getBoolean(KEY_API_AUTO_FALLBACK, true),
             batchIntervalSec = prefs.getInt(KEY_BATCH_INTERVAL_SEC, 6).coerceIn(4, 10),
-            minConfidenceFilter = prefs.getFloat(KEY_MIN_CONFIDENCE, 0.0f).coerceIn(0f, 0.85f),
+            minConfidenceFilter = safeMinConf,
             calmMode = prefs.getBoolean(KEY_CALM_MODE, true),
             liveHeadphoneSolo = prefs.getBoolean(KEY_HEADPHONE_SOLO, false),
             superActuaTrueBlack = prefs.getBoolean(KEY_TRUE_BLACK, true),
@@ -50,39 +55,43 @@ class SecurePreferences(private val context: Context) {
             targetLanguageCode = prefs.getString(KEY_TARGET_LANG, "en") ?: "en",
             showOriginalWithTranslation = prefs.getBoolean(KEY_SHOW_ORIGINAL, true)
         )
-    }
+    }.getOrDefault(AppSettings())
 
     fun saveSettings(settings: AppSettings) {
-        val encrypted = if (settings.geminiApiKey.isBlank()) {
-            null
-        } else {
-            encryptApiKey(settings.geminiApiKey.trim())
+        runCatching {
+            val encrypted = if (settings.geminiApiKey.isBlank()) {
+                null
+            } else {
+                encryptApiKey(settings.geminiApiKey.trim())
+            }
+            val safeBudget = settings.apiDailyBudgetUsd.takeIf { it.isFinite() }?.coerceIn(0f, 100f) ?: 1.00f
+            val safeMinConf = settings.minConfidenceFilter.takeIf { it.isFinite() }?.coerceIn(0f, 0.85f) ?: 0.0f
+            prefs.edit()
+                .putString(KEY_API_CIPHERTEXT, encrypted)
+                .putBoolean(KEY_CLOUD_AI_ENABLED, settings.cloudAiEnabled)
+                .putString(KEY_MODEL, settings.geminiModel)
+                .putInt(KEY_API_MAX_RPM, settings.apiMaxRpm.coerceIn(0, 120))
+                .putInt(KEY_API_DAILY_LIMIT, settings.apiDailyRequestLimit.coerceIn(0, 50_000))
+                .putFloat(KEY_API_DAILY_BUDGET, safeBudget)
+                .putBoolean(KEY_API_AUTO_FALLBACK, settings.apiAutoFallbackOnQuota)
+                .putInt(KEY_BATCH_INTERVAL_SEC, settings.batchIntervalSec.coerceIn(4, 10))
+                .putFloat(KEY_MIN_CONFIDENCE, safeMinConf)
+                .putBoolean(KEY_CALM_MODE, settings.calmMode)
+                .putBoolean(KEY_HEADPHONE_SOLO, settings.liveHeadphoneSolo)
+                .putBoolean(KEY_TRUE_BLACK, settings.superActuaTrueBlack)
+                .putBoolean(KEY_UNPROCESSED_AUDIO, settings.preferUnprocessedAudio)
+                .putBoolean(KEY_USE_GEMINI_NANO, settings.useGeminiNanoOnDevice)
+                .putString(KEY_MIC_DIRECTION, settings.micDirectionPreset.name)
+                .putBoolean(KEY_SONG_CANCEL, settings.enableSongLookupAndCancel)
+                .putBoolean(KEY_ANC_FALLBACK, settings.enableAncFallback)
+                .putBoolean(KEY_VOICE_PEEL, settings.enableVoicePeel)
+                .putBoolean(KEY_SIM_MUSIC, settings.simulateVenueMusic)
+                .putBoolean(KEY_SIM_UNMATCHED, settings.simulateUnmatchedSong)
+                .putBoolean(KEY_TRANSLATION, settings.enableTranslation)
+                .putString(KEY_TARGET_LANG, settings.targetLanguageCode)
+                .putBoolean(KEY_SHOW_ORIGINAL, settings.showOriginalWithTranslation)
+                .apply()
         }
-        prefs.edit()
-            .putString(KEY_API_CIPHERTEXT, encrypted)
-            .putBoolean(KEY_CLOUD_AI_ENABLED, settings.cloudAiEnabled)
-            .putString(KEY_MODEL, settings.geminiModel)
-            .putInt(KEY_API_MAX_RPM, settings.apiMaxRpm.coerceIn(0, 120))
-            .putInt(KEY_API_DAILY_LIMIT, settings.apiDailyRequestLimit.coerceIn(0, 50_000))
-            .putFloat(KEY_API_DAILY_BUDGET, settings.apiDailyBudgetUsd.coerceIn(0f, 100f))
-            .putBoolean(KEY_API_AUTO_FALLBACK, settings.apiAutoFallbackOnQuota)
-            .putInt(KEY_BATCH_INTERVAL_SEC, settings.batchIntervalSec.coerceIn(4, 10))
-            .putFloat(KEY_MIN_CONFIDENCE, settings.minConfidenceFilter.coerceIn(0f, 0.85f))
-            .putBoolean(KEY_CALM_MODE, settings.calmMode)
-            .putBoolean(KEY_HEADPHONE_SOLO, settings.liveHeadphoneSolo)
-            .putBoolean(KEY_TRUE_BLACK, settings.superActuaTrueBlack)
-            .putBoolean(KEY_UNPROCESSED_AUDIO, settings.preferUnprocessedAudio)
-            .putBoolean(KEY_USE_GEMINI_NANO, settings.useGeminiNanoOnDevice)
-            .putString(KEY_MIC_DIRECTION, settings.micDirectionPreset.name)
-            .putBoolean(KEY_SONG_CANCEL, settings.enableSongLookupAndCancel)
-            .putBoolean(KEY_ANC_FALLBACK, settings.enableAncFallback)
-            .putBoolean(KEY_VOICE_PEEL, settings.enableVoicePeel)
-            .putBoolean(KEY_SIM_MUSIC, settings.simulateVenueMusic)
-            .putBoolean(KEY_SIM_UNMATCHED, settings.simulateUnmatchedSong)
-            .putBoolean(KEY_TRANSLATION, settings.enableTranslation)
-            .putString(KEY_TARGET_LANG, settings.targetLanguageCode)
-            .putBoolean(KEY_SHOW_ORIGINAL, settings.showOriginalWithTranslation)
-            .apply()
     }
 
     private fun getOrCreateMasterKey(): SecretKey? {
