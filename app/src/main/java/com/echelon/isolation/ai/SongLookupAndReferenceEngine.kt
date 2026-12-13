@@ -238,8 +238,18 @@ class SongLookupAndReferenceEngine(
             }
         }
 
-        // Failed song match or alignment miss -> engage ANC-style blind anti-phase cancellation
+        // Failed song match or alignment miss -> engage ANC-style blind anti-phase ONLY if continuous bed exists
         if (enableAncFallback && rawBatchPcm.size >= 512) {
+            if (!AncFallbackCanceller.hasContinuousBackgroundBed(rawBatchPcm, sampleRate)) {
+                return PostHocCancellationOutcome(
+                    cleanedPcm = rawBatchPcm.copyOf(),
+                    modeUsed = InverseWaveMode.OFF,
+                    cancellationDb = 0f,
+                    isPhaseLocked = false,
+                    alignedOffsetSec = 0f,
+                    statusDetail = "Clean speech floor — ANC standby (no continuous music bed)"
+                )
+            }
             val anc = AncFallbackCanceller()
             // Warm up predictor weights on first pass, then subtract cleanly across the batch
             anc.processHop(rawBatchPcm, aggressiveness = 0.92f)

@@ -118,6 +118,63 @@ class InverseWaveAndAncTest {
         )
     }
 
+    @Test
+    fun `anc blind fallback preserves syllabic speech bursts and skips rooms without continuous music bed`() {
+        val sampleRate = 16000
+        val totalSamples = sampleRate * 2 // 2 seconds
+
+        // Continuous multi-harmonic background bed (~ -22 dBFS)
+        val continuousBed = ShortArray(totalSamples) { n ->
+            val t = n.toDouble() / sampleRate
+            (1800.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 110.0 * t) +
+                1500.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 220.0 * t) +
+                1100.0 * kotlin.math.sin(2.0 * kotlin.math.PI * 330.0 * t)).toInt().toShort()
+        }
+        org.junit.Assert.assertTrue(
+            "Expected continuous bed detector to trigger on continuous music bed",
+            AncFallbackCanceller.hasContinuousBackgroundBed(continuousBed, sampleRate)
+        )
+
+        // Intermittent syllabic speech bursts (~140ms syllables separated by ~220ms silence pauses)
+        val syllabicSpeech = ShortArray(totalSamples) { n ->
+            val cycleIdx = n % 5760 // 360ms period (2240 samples speech + 3520 samples pause)
+            if (cycleIdx < 2240) {
+                val u = cycleIdx.toDouble() / 2240.0
+                val env = kotlin.math.sin(kotlin.math.PI * u)
+                val f0 = 135.0 + 70.0 * u
+                val phase1 = 2.0 * kotlin.math.PI * f0 * (cycleIdx.toDouble() / sampleRate)
+                val phase2 = 2.0 * phase1
+                val s = env * (4500.0 * kotlin.math.sin(phase1) + 2600.0 * kotlin.math.sin(phase2))
+                s.toInt().toShort()
+            } else {
+                0
+            }
+        }
+        org.junit.Assert.assertFalse(
+            "Expected continuous bed detector to return false for intermittent syllabic speech room",
+            AncFallbackCanceller.hasContinuousBackgroundBed(syllabicSpeech, sampleRate)
+        )
+
+        val anc = AncFallbackCanceller()
+        val out = ShortArray(totalSamples)
+        val hopSize = 256
+        var offset = 0
+        while (offset + hopSize <= totalSamples) {
+            val hop = syllabicSpeech.copyOfRange(offset, offset + hopSize)
+            val cleaned = anc.processHop(hop, aggressiveness = 0.92f)
+            cleaned.cleanedPcm.copyInto(out, destinationOffset = offset)
+            offset += hopSize
+        }
+
+        val inPower = rmsPower(syllabicSpeech, 0, totalSamples - hopSize)
+        val outPower = rmsPower(out, 0, totalSamples - hopSize)
+        val lossDb = 10.0 * kotlin.math.log10((inPower + 1e-12) / (outPower + 1e-12))
+        org.junit.Assert.assertTrue(
+            "Expected syllabic speech energy retention within 2.5 dB, lost $lossDb dB",
+            kotlin.math.abs(lossDb) <= 2.5
+        )
+    }
+
     private fun rmsPower(pcm: ShortArray, start: Int, end: Int): Double {
         var sum = 0.0
         val count = (end - start).coerceAtLeast(1)

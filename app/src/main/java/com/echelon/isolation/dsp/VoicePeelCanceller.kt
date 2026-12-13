@@ -16,7 +16,7 @@ data class VoicePeelResult(
  * subtracting it out so quieter background conversations stand out cleanly for batch decoding.
  */
 class VoicePeelCanceller(
-    private val numTaps: Int = 16,
+    private val numTaps: Int = 32,
     private val stepSize: Float = 0.24f,
     private val regularization: Float = 1e-4f,
     private val leakage: Float = 0.9995f
@@ -33,7 +33,8 @@ class VoicePeelCanceller(
 
     fun peelForegroundFromMix(
         mixHop: ShortArray,
-        foregroundEstimateHop: ShortArray
+        foregroundEstimateHop: ShortArray,
+        adaptWeights: Boolean = true
     ): VoicePeelResult {
         val len = minOf(mixHop.size, foregroundEstimateHop.size)
         val out = ShortArray(len)
@@ -58,11 +59,21 @@ class VoicePeelCanceller(
                 tapPower += fk * fk
             }
 
-            // Subtract phase-matched foreground waveform from the mixture
-            val peeled = m - fgMatched
-            val normStep = (stepSize * peeled) / tapPower
-            for (k in 0 until numTaps) {
-                weights[k] = (weights[k] * leakage + normStep * fgDelayLine[k]).coerceIn(-2.0f, 2.0f)
+            // Subtract phase-matched foreground waveform; gate subtraction & weight updates during pauses
+            val peeled = if (adaptWeights) {
+                m - fgMatched
+            } else {
+                m - 0.35f * fgMatched
+            }
+            if (adaptWeights) {
+                val normStep = (stepSize * peeled) / tapPower
+                for (k in 0 until numTaps) {
+                    weights[k] = (weights[k] * leakage + normStep * fgDelayLine[k]).coerceIn(-2.0f, 2.0f)
+                }
+            } else {
+                for (k in 0 until numTaps) {
+                    weights[k] *= 0.999f
+                }
             }
 
             mixEnergy += m * m

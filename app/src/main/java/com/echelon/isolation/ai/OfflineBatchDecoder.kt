@@ -61,7 +61,7 @@ class OfflineBatchDecoder(
         }
 
         val results = mutableListOf<OfflineDecodedCluster>()
-        for (cluster in separation.clusters) {
+        for (cluster in separation.clusters.take(2)) {
             val stemFile = stemFilesByCluster[cluster.localClusterId]
             val normalizedPcm = normalizedStemsByCluster[cluster.localClusterId]
                 ?: AudioGainNormalizer.normalizeSpeechStem(cluster.stemPcm)

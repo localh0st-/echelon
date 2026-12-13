@@ -2,7 +2,7 @@
 
 **Single-Microphone Overlapping Conversation Isolator, Post-Hoc Song Inverse-Wave Canceller & Hybrid AI Decoder/Translator for Android — Optimized for Google Pixel 11 Pro**
 
-> **Release Track**: Pre-release builds follow `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> **`v0.5.1`** startup crash hotfix & Android 14/15/16 service/UI hardening); `1.x.x` is reserved for the final production release.
+> **Release Track**: Pre-release builds follow `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> `v0.5.1` -> **`v0.5.2`** UNPROCESSED mic conditioning, speech-safe ANC, 256-sample VoicePeel alignment, consonant preservation & single-SpeechRecognizer ASR); `1.x.x` is reserved for the final production release.
 
 Echelon reduces sensory overload in crowded venues (cafés, bars, restaurants, conferences, transit) by splitting a **single microphone stream** into real-time foreground and interval-batched background pipelines:
 

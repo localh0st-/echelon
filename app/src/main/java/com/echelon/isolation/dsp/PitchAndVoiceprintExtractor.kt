@@ -257,7 +257,7 @@ class PitchAndVoiceprintExtractor(
 
         for (m in 0 until numMelBands) {
             val weights = melFilters[m]
-            var energy = 1e-5f
+            var energy = 1e-9f
             for (k in 1 until numBins) {
                 energy += weights[k] * magSpectrum[k] * magSpectrum[k]
             }

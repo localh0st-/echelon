@@ -73,43 +73,35 @@ class MonoMultiSpeakerSeparator(
         rawMixPcm: ShortArray,
         backgroundResidualPcm: ShortArray = rawMixPcm
     ): BatchSeparationResult {
-        if (rawMixPcm.size < stft.frameSize) {
+        val analysisPcm = if (backgroundResidualPcm.size >= stft.frameSize) backgroundResidualPcm else rawMixPcm
+        if (analysisPcm.size < stft.frameSize) {
             return BatchSeparationResult(emptyList(), 0f, -60f)
         }
 
-        val residualFloat = FloatArray(backgroundResidualPcm.size) { i ->
-            backgroundResidualPcm[i] / 32768f
-        }
-        val rawFloat = FloatArray(rawMixPcm.size) { i ->
-            rawMixPcm[i] / 32768f
+        val residualFloat = FloatArray(analysisPcm.size) { i ->
+            analysisPcm[i] / 32768f
         }
 
         val frameSize = stft.frameSize
         val hopSize = stft.hopSize
-        val numFrames = ((rawFloat.size - frameSize) / hopSize) + 1
+        val numFrames = ((residualFloat.size - frameSize) / hopSize) + 1
         if (numFrames <= 0) {
             return BatchSeparationResult(emptyList(), 0f, -60f)
         }
 
         val frames = ArrayList<AnalyzedFrame>(numFrames)
         val frameBuf = FloatArray(frameSize)
-        val rawFrameBuf = FloatArray(frameSize)
         val rmsList = FloatArray(numFrames)
 
         for (t in 0 until numFrames) {
             val start = t * hopSize
             System.arraycopy(residualFloat, start, frameBuf, 0, frameSize)
-            System.arraycopy(rawFloat, start, rawFrameBuf, 0, frameSize)
 
             val resReal = FloatArray(frameSize)
             val resImag = FloatArray(frameSize)
             val resMag = FloatArray(stft.numBins)
             stft.forward(frameBuf, resReal, resImag)
             stft.computeMagnitude(resReal, resImag, resMag)
-
-            val rawReal = FloatArray(frameSize)
-            val rawImag = FloatArray(frameSize)
-            stft.forward(rawFrameBuf, rawReal, rawImag)
 
             val features = extractor.extractFrameFeatures(frameBuf, resMag)
             rmsList[t] = features.rmsDb
@@ -122,8 +114,8 @@ class MonoMultiSpeakerSeparator(
             frames.add(
                 AnalyzedFrame(
                     index = t,
-                    real = rawReal,
-                    imag = rawImag,
+                    real = resReal,
+                    imag = resImag,
                     mag = resMag,
                     features = features,
                     isSpeech = false,
@@ -145,7 +137,7 @@ class MonoMultiSpeakerSeparator(
                 -32f
             )
         }
-        val speechThresholdDb = (noiseFloorDb + 4.0f).coerceIn(-50f, -24f)
+        val speechThresholdDb = (noiseFloorDb + 3.8f).coerceIn(-58f, -24f)
 
         val speechFrames = ArrayList<AnalyzedFrame>()
         var overlapCount = 0
@@ -237,17 +229,40 @@ class MonoMultiSpeakerSeparator(
             }
         }
 
+        // Consonant temporal hangover (±3 frames = ±48 ms) preserves unvoiced onset/coda plosives & fricatives
+        val baseOwnership = frameOwnership.copyOf()
+        for (t in 0 until numFrames) {
+            if (baseOwnership[t] == -1 && frames[t].features.rmsDb > noiseFloorDb + 2.0f) {
+                var nearestCluster = -1
+                var bestDist = 4
+                for (delta in -3..3) {
+                    val idx = t + delta
+                    if (idx in 0 until numFrames && baseOwnership[idx] >= 0) {
+                        val d = abs(delta)
+                        if (d < bestDist) {
+                            bestDist = d
+                            nearestCluster = baseOwnership[idx]
+                        }
+                    }
+                }
+                if (nearestCluster >= 0) {
+                    frameOwnership[t] = nearestCluster
+                }
+            }
+        }
+
         val hopDurationMs = (hopSize * 1000L) / sampleRate
         val resultClusters = ArrayList<SeparatedSpeakerCluster>(validClusters.size)
 
         for (cIdx in validClusters.indices) {
             val cluster = validClusters[cIdx]
-            val outFloat = FloatArray(rawFloat.size)
+            val outFloat = FloatArray(residualFloat.size)
             val realBuf = FloatArray(frameSize)
             val imagBuf = FloatArray(frameSize)
             val timeOut = FloatArray(frameSize)
             val workImag = FloatArray(frameSize)
             val mask = FloatArray(stft.numBins)
+            val prevMask = FloatArray(stft.numBins) { 0.5f }
             val comb = clusterHarmonicCombs[cIdx]
 
             var clusterSignalEnergy = 1e-6f
@@ -266,26 +281,44 @@ class MonoMultiSpeakerSeparator(
                 val temporalGain = when {
                     isOwner -> 1.0f
                     hasSecondaryMatch -> 0.85f
-                    owner >= 0 -> 0.14f
-                    else -> 0.08f
+                    owner >= 0 -> 0.16f
+                    else -> 0.12f
                 }
 
-                for (k in 0 until stft.numBins) {
-                    var sumOtherCombs = 0.08f
-                    for (otherIdx in validClusters.indices) {
-                        if (otherIdx != cIdx) {
-                            sumOtherCombs += clusterHarmonicCombs[otherIdx][k] * 0.7f
+                if (validClusters.size == 1) {
+                    val soloGain = if (isOwner) 0.95f else 0.25f
+                    for (k in 0 until stft.numBins) {
+                        val smoothed = 0.28f * prevMask[k] + 0.72f * soloGain
+                        mask[k] = smoothed
+                        prevMask[k] = smoothed
+
+                        val binPower = f.mag[k] * f.mag[k]
+                        if (isOwner) {
+                            clusterSignalEnergy += binPower * smoothed
+                            clusterResidualEnergy += binPower * (1f - smoothed) * 0.5f
                         }
                     }
-                    val targetSpectral = comb[k] * temporalGain
-                    val irm = (targetSpectral / (targetSpectral + sumOtherCombs + 0.05f))
-                        .coerceIn(0.03f, 1.0f)
-                    mask[k] = irm
+                } else {
+                    for (k in 0 until stft.numBins) {
+                        var sumOtherCombs = 0.08f
+                        for (otherIdx in validClusters.indices) {
+                            if (otherIdx != cIdx) {
+                                sumOtherCombs += clusterHarmonicCombs[otherIdx][k] * 0.7f
+                            }
+                        }
+                        val effectiveComb = f.features.voicedScore * comb[k] + (1f - f.features.voicedScore) * 0.75f
+                        val targetSpectral = effectiveComb * temporalGain
+                        val irm = (targetSpectral / (targetSpectral + sumOtherCombs + 0.05f))
+                            .coerceIn(0.03f, 1.0f)
+                        val smoothed = 0.28f * prevMask[k] + 0.72f * irm
+                        mask[k] = smoothed
+                        prevMask[k] = smoothed
 
-                    val binPower = f.mag[k] * f.mag[k]
-                    if (isOwner || hasSecondaryMatch) {
-                        clusterSignalEnergy += binPower * irm
-                        clusterResidualEnergy += binPower * (1f - irm) * 0.5f
+                        val binPower = f.mag[k] * f.mag[k]
+                        if (isOwner || hasSecondaryMatch) {
+                            clusterSignalEnergy += binPower * smoothed
+                            clusterResidualEnergy += binPower * (1f - smoothed) * 0.5f
+                        }
                     }
                 }
 
@@ -302,8 +335,21 @@ class MonoMultiSpeakerSeparator(
                 }
             }
 
-            val stemPcm = ShortArray(outFloat.size) { i ->
-                (outFloat[i] * 32768f).roundToInt().coerceIn(-32768, 32767).toShort()
+            val firstFrame = cluster.frameIndices.minOrNull() ?: 0
+            val lastFrame = cluster.frameIndices.maxOrNull() ?: 0
+
+            val trimStartSample = (firstFrame - 8).coerceAtLeast(0) * hopSize
+            val trimEndSample = minOf(outFloat.size, (lastFrame + 12) * hopSize)
+            val trimmedLen = trimEndSample - trimStartSample
+            val minTrimLen = minOf(outFloat.size, sampleRate)
+            val activeFloat = if (trimmedLen >= minTrimLen) {
+                outFloat.copyOfRange(trimStartSample, trimEndSample)
+            } else {
+                outFloat
+            }
+
+            val stemPcm = ShortArray(activeFloat.size) { i ->
+                (activeFloat[i] * 32768f).roundToInt().coerceIn(-32768, 32767).toShort()
             }
 
             val snrDb = (10f * log10(clusterSignalEnergy / (clusterResidualEnergy + 1e-6f)))
@@ -318,9 +364,6 @@ class MonoMultiSpeakerSeparator(
             }
             val clarity = (0.35f + 0.45f * ((snrDb + 4f) / 24f).coerceIn(0f, 1f) +
                 0.20f * (1f - clusterOverlapRatio)).coerceIn(0.15f, 0.98f)
-
-            val firstFrame = cluster.frameIndices.minOrNull() ?: 0
-            val lastFrame = cluster.frameIndices.maxOrNull() ?: 0
 
             var simSum = 0f
             for (fIdx in cluster.frameIndices) {

@@ -27,6 +27,10 @@ class SingleMicCaptureEngine(
     var activeAudioSourceName: String = "Standby"
         private set
 
+    @Volatile
+    var isUsingUnprocessedSource: Boolean = false
+        private set
+
     @SuppressLint("MissingPermission")
     fun start(
         scope: CoroutineScope,
@@ -69,10 +73,12 @@ class SingleMicCaptureEngine(
         }
 
         if (createdRecord == null) {
+            isUsingUnprocessedSource = false
             onError("Unable to initialize single-microphone AudioRecord on this device.")
             return false
         }
 
+        isUsingUnprocessedSource = chosenSource == MediaRecorder.AudioSource.UNPROCESSED
         activeAudioSourceName = when (chosenSource) {
             MediaRecorder.AudioSource.UNPROCESSED -> "Pixel Unprocessed Mic"
             MediaRecorder.AudioSource.VOICE_RECOGNITION -> "Voice Recognition Mic"
@@ -137,6 +143,7 @@ class SingleMicCaptureEngine(
                 if (activeRecord === createdRecord) {
                     activeRecord = null
                 }
+                isUsingUnprocessedSource = false
                 activeAudioSourceName = "Standby"
             }
         }
@@ -156,6 +163,7 @@ class SingleMicCaptureEngine(
             runCatching { rec.release() }
         }
         activeRecord = null
+        isUsingUnprocessedSource = false
         activeAudioSourceName = "Standby"
     }
 }

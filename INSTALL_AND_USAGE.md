@@ -1,11 +1,18 @@
-# Installing & Using Echelon v0.5.1 (Pre-Release) on Google Pixel 11 Pro
+# Installing & Using Echelon v0.5.2 (Pre-Release) on Google Pixel 11 Pro
 
-> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> **`v0.5.1`** startup crash hotfix & runtime stability hardening). `1.0.0` is reserved for the final release.
+> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> `v0.5.1` -> **`v0.5.2`** UNPROCESSED mic conditioning, speech-safe ANC, 256-sample VoicePeel alignment & serialized single-SpeechRecognizer ASR). `1.0.0` is reserved for the final release.
 
 ## 1. Installing / Updating the APK
-1. Download **`Echelon-v0.5.1-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
-2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 7`, installs cleanly over any previous build).
+1. Download **`Echelon-v0.5.2-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
+2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 8`, installs cleanly over any previous build).
 3. Open **Echelon** and grant **Microphone** permission when tapping **Start Live Mic**.
+
+## What's New in `v0.5.2-pixel11pro`
+- **UNPROCESSED Mic Gain Conditioning (`MicInputConditioner`)**: Removes sub-55 Hz DC/handling rumble and applies adaptive makeup gain (up to 22x on Pixel `AudioSource.UNPROCESSED`) toward `-17 dBFS` with soft-limiting above `26500` and unity decay below `-68 dBFS`.
+- **Speech-Safe 40 ms ANC & Continuous-Bed Gate**: Removed the destructive 3 ms blind ANC from live foreground speech; post-hoc `AncFallbackCanceller` now uses a `640`-sample (`40 ms`) delay with double-talk freeze and only engages when `hasContinuousBackgroundBed` confirms a real music/ambient floor (`25th-percentile frame RMS > -40 dBFS`).
+- **Exact 256-Sample Voice-Peel STFT Alignment**: Delays the mix hop by 1 hop (`256` samples / `16 ms`) to match `RealtimeForegroundIsolator` STFT latency, freezes weight adaptation during foreground pauses, and preserves peeled background audio even when post-hoc ANC is `OFF`.
+- **Consonant Preservation & Voiceprint Stability**: Lowered `MonoMultiSpeakerSeparator` floor (`-58 dBFS`), added `±3`-frame consonant temporal hangover, softened comb notches on solo/unvoiced speech, capped offline decoding to top 2 stems, and lowered Mel floor to `1e-9f` in `PitchAndVoiceprintExtractor`.
+- **Serialized Single-`SpeechRecognizer` Coordination**: Serializes Android `SpeechRecognizer` access via `recognizerMutex` with pause-buffering for foreground audio during 2-second batch stem transcription, `onReadyForSpeech` gating, `16 ms` chunk pacing, and recent foreground echo deduplication.
 
 ## 2. What's Fixed in `v0.5.1-pixel11pro`
 - **Startup Crash Hotfix**: Fixed a deterministic `NullPointerException` during `ExternalSpeakerTestPlayer` initialization (`_state` accessed before property initialization inside `EchelonApp.onCreate()`).

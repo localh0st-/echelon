@@ -153,14 +153,23 @@ class RealtimeForegroundIsolator(
         var bgEnergy = 1e-7f
         var noiseEnergy = 1e-7f
 
+        val useAggressiveComb = overlapDetected || pinned != null
+        val wienerBias = if (useAggressiveComb) 1.15f else 0.85f
+        val wienerFloor = if (useAggressiveComb) 0.08f else 0.16f
+        val voicedWeight = (features.voicedScore * 1.2f).coerceIn(0.15f, 0.88f)
+
         for (k in 0 until numBins) {
             val power = mag[k] * mag[k]
             val nPsd = noisePsd[k].coerceAtLeast(1e-7f)
             val postSnr = (power / nPsd).coerceAtLeast(0f)
-            val wiener = (postSnr / (postSnr + 1.15f)).coerceIn(0.08f, 1.0f)
+            val wiener = (postSnr / (postSnr + wienerBias)).coerceIn(wienerFloor, 1.0f)
 
             val combGain = if (targetPitch > 0f) {
-                0.15f + 0.85f * targetComb[k]
+                if (useAggressiveComb) {
+                    (1.0f - voicedWeight) + voicedWeight * targetComb[k]
+                } else {
+                    0.78f + 0.22f * targetComb[k]
+                }
             } else {
                 1.0f
             }

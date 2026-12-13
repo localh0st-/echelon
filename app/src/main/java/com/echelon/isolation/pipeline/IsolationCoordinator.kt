@@ -24,6 +24,7 @@ import com.echelon.isolation.audio.RealtimeForegroundTranscriber
 import com.echelon.isolation.audio.SingleMicCaptureEngine
 import com.echelon.isolation.device.Pixel11ProOptimizer
 import com.echelon.isolation.dsp.AncFallbackCanceller
+import com.echelon.isolation.dsp.MicInputConditioner
 import com.echelon.isolation.dsp.MonoMultiSpeakerSeparator
 import com.echelon.isolation.dsp.RealtimeForegroundIsolator
 import com.echelon.isolation.dsp.VoicePeelCanceller
@@ -88,6 +89,7 @@ class IsolationCoordinator(private val context: Context) {
     )
 
     private val foregroundIsolator = RealtimeForegroundIsolator()
+    private val micConditioner = MicInputConditioner()
     private val liveAncCanceller = AncFallbackCanceller()
     private val voicePeelCanceller = VoicePeelCanceller()
     private val multiSpeakerSeparator = MonoMultiSpeakerSeparator()
@@ -169,6 +171,9 @@ class IsolationCoordinator(private val context: Context) {
     @Volatile
     private var isForegroundServiceActive: Boolean = false
 
+    @Volatile
+    private var previousConditionedHop: ShortArray? = null
+
     init {
         scope.launch {
             runCatching { nanoSpeechEngine.initializeAndWarmup() }
@@ -209,6 +214,8 @@ class IsolationCoordinator(private val context: Context) {
         }
 
         foregroundIsolator.reset()
+        micConditioner.reset()
+        previousConditionedHop = null
         liveAncCanceller.reset()
         voicePeelCanceller.reset()
         _captureMode.value = CaptureMode.LIVE_MICROPHONE
@@ -273,6 +280,8 @@ class IsolationCoordinator(private val context: Context) {
     fun startCrowdSimulator() {
         stopCapture()
         foregroundIsolator.reset()
+        micConditioner.reset()
+        previousConditionedHop = null
         liveAncCanceller.reset()
         voicePeelCanceller.reset()
         _captureMode.value = CaptureMode.CROWD_SIMULATOR
@@ -330,10 +339,12 @@ class IsolationCoordinator(private val context: Context) {
 
     fun triggerPostHocSongLookupAndReClean() {
         scope.launch {
+            val isSim = _captureMode.value == CaptureMode.CROWD_SIMULATOR
+            val curSettings = _settings.value
             val msg = batchProcessor.triggerPostHocSongLookupAndReClean(
                 scope = scope,
-                settings = _settings.value,
-                isSimulation = _captureMode.value == CaptureMode.CROWD_SIMULATOR,
+                settings = curSettings,
+                isSimulation = isSim,
                 recentForeground = _foregroundState.value.liveText,
                 onBackgroundUtteranceAdded = { label, topic, colorIdx, utterance ->
                     appendTranscriptHistoryEntry(
@@ -350,7 +361,11 @@ class IsolationCoordinator(private val context: Context) {
                     ingestCloudForegroundUtterance(cloudFgUtterance)
                 }
             )
-            _statusBannerMessage.value = msg
+            _statusBannerMessage.value = if (!curSettings.isCloudApiActive && !isSim) {
+                "$msg • Enable Cloud API switch to ID songs by title"
+            } else {
+                msg
+            }
         }
     }
 
@@ -402,39 +417,47 @@ class IsolationCoordinator(private val context: Context) {
         }
     }
 
-    private fun onIncomingAudioHop(hop: ShortArray) {
+    private fun onIncomingAudioHop(rawHop: ShortArray) {
         val currentSettings = _settings.value
-
-        // Real-time ANC blind anti-phase pre-cleaning on foreground path when enabled
-        val fgInputHop = if (currentSettings.enableAncFallback) {
-            liveAncCanceller.processHop(hop, aggressiveness = 0.85f).cleanedPcm
+        val hop = if (_captureMode.value == CaptureMode.LIVE_MICROPHONE) {
+            micConditioner.processHop(rawHop, singleMicEngine.isUsingUnprocessedSource)
         } else {
-            hop
+            rawHop
         }
 
-        val isolated = foregroundIsolator.processHop(fgInputHop)
+        val isolated = foregroundIsolator.processHop(hop)
         latestSnrDb = isolated.estimatedSnrDb
         latestLevelDb = isolated.foregroundRmsDb
         latestPitchHz = isolated.dominantPitchHz
         latestOverlap = isolated.overlapDetected
         latestInstantConfidence = isolated.instantAcousticConfidence
 
-        // Time-domain inverse-wave Voice Peeling: subtract phase-matched foreground voice from raw mix
-        val bgForBatch = if (currentSettings.enableVoicePeel) {
-            val peel = voicePeelCanceller.peelForegroundFromMix(hop, isolated.foregroundPcm)
-            latestVoicePeelDb = peel.peelAttenuationDb
-            peel.peeledBackgroundPcm
-        } else {
-            latestVoicePeelDb = 0f
-            isolated.backgroundResidualPcm
-        }
-
         foregroundTranscriber.feedIsolatedForegroundPcm(isolated.foregroundPcm)
-        // Store raw un-altered hop + voice-peeled hop so post-hoc song lookup can align clean reference waveforms
-        batchProcessor.appendAudioHop(
-            rawMixHop = hop,
-            bgResidualHop = bgForBatch
-        )
+
+        // Delay the conditioned mix hop by 1 hop (256 samples = 16 ms) to align with the STFT output latency
+        val alignedMixHop = previousConditionedHop
+        previousConditionedHop = hop.copyOf()
+        if (alignedMixHop != null && alignedMixHop.size == isolated.foregroundPcm.size) {
+            val fgDominant = isolated.estimatedSnrDb >= 3.5f && isolated.foregroundRmsDb > -38f
+            val bgForBatch = if (currentSettings.enableVoicePeel) {
+                val peel = voicePeelCanceller.peelForegroundFromMix(
+                    mixHop = alignedMixHop,
+                    foregroundEstimateHop = isolated.foregroundPcm,
+                    adaptWeights = fgDominant
+                )
+                latestVoicePeelDb = peel.peelAttenuationDb
+                peel.peeledBackgroundPcm
+            } else {
+                latestVoicePeelDb = 0f
+                isolated.backgroundResidualPcm
+            }
+
+            // Store aligned conditioned mix hop + voice-peeled hop
+            batchProcessor.appendAudioHop(
+                rawMixHop = alignedMixHop,
+                bgResidualHop = bgForBatch
+            )
+        }
 
         if (currentSettings.liveHeadphoneSolo) {
             val played = audioPlayer.writeLiveForegroundIfHeadphonesConnected(isolated.foregroundPcm)
@@ -799,6 +822,8 @@ class IsolationCoordinator(private val context: Context) {
         foregroundTranscriber.stop()
         batchProcessor.stop()
         audioPlayer.stopLiveMonitoring()
+        micConditioner.reset()
+        previousConditionedHop = null
         _captureMode.value = CaptureMode.STOPPED
         _foregroundState.update {
             it.copy(

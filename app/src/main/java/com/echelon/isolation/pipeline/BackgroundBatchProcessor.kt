@@ -370,6 +370,8 @@ class BackgroundBatchProcessor(
                 enableSongReference = settings.enableSongLookupAndCancel,
                 enableAncFallback = settings.enableAncFallback
             ).cleanedPcm
+        } else if (bgPcm.isNotEmpty()) {
+            bgPcm
         } else {
             cleanedRawPcm
         }
@@ -560,6 +562,9 @@ class BackgroundBatchProcessor(
         }
 
         for (item in offlineDecoded) {
+            if (!isSimulation && isDuplicateOfRecentForeground(item.transcript, recentForeground)) {
+                continue
+            }
             val matchedSpeakerId = if (isSimulation) {
                 speakerRegistry.matchOrCreateByVoiceprint(
                     voiceprint = item.voiceprint,
@@ -808,6 +813,23 @@ class BackgroundBatchProcessor(
             val midC = (c.startOffsetMs + c.endOffsetMs) / 2L
             abs(midDto - midC)
         }
+    }
+
+    private fun isDuplicateOfRecentForeground(bgText: String, recentFg: String): Boolean {
+        if (bgText.isBlank() || recentFg.isBlank()) return false
+        val normalizeRegex = Regex("[^a-z0-9\\s]")
+        val bgTokens = bgText.lowercase(java.util.Locale.US)
+            .replace(normalizeRegex, " ")
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+        val fgTokens = recentFg.lowercase(java.util.Locale.US)
+            .replace(normalizeRegex, " ")
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+            .toSet()
+        if (bgTokens.size < 2 || fgTokens.size < 2) return false
+        val overlapCount = bgTokens.count { it in fgTokens }
+        return (overlapCount.toFloat() / bgTokens.size.toFloat()) >= 0.70f
     }
 
     fun toggleMute(speakerId: String) {
