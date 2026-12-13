@@ -87,7 +87,15 @@ class PitchAndVoiceprintExtractor(
         val arithMean = totalMag / bandCount.coerceAtLeast(1)
         val spectralFlatness = (geomMean / (arithMean + 1e-6f)).coerceIn(0f, 1f)
 
-        val (primaryPitchHz, primarySalience) = estimatePitchHss(magSpectrum)
+        var totalMagEnergy = 1e-6f
+        for (k in 2 until numBins) {
+            totalMagEnergy += magSpectrum[k]
+        }
+
+        val (primaryPitchHz, primarySalience) = estimatePitchHss(
+            magSpectrum = magSpectrum,
+            referenceTotalEnergy = totalMagEnergy
+        )
         val harmonicRatio = computeHarmonicEnergyRatio(magSpectrum, primaryPitchHz)
         val voicedScore = ((1f - spectralFlatness) * 0.5f + harmonicRatio * 0.5f).coerceIn(0f, 1f)
 
@@ -96,8 +104,9 @@ class PitchAndVoiceprintExtractor(
             suppressHarmonics(suppressedSpectrum, primaryPitchHz, bandwidthHz = 28f)
         }
         val (secondaryPitchHz, secondarySalience) = estimatePitchHss(
-            suppressedSpectrum,
-            excludedPitchHz = primaryPitchHz
+            magSpectrum = suppressedSpectrum,
+            excludedPitchHz = primaryPitchHz,
+            referenceTotalEnergy = totalMagEnergy
         )
 
         val voiceprint = computeVoiceprint16D(
@@ -121,11 +130,24 @@ class PitchAndVoiceprintExtractor(
 
     private fun estimatePitchHss(
         magSpectrum: FloatArray,
-        excludedPitchHz: Float = 0f
+        excludedPitchHz: Float = 0f,
+        referenceTotalEnergy: Float = 0f
     ): Pair<Float, Float> {
-        var totalEnergy = 1e-6f
-        for (k in 2 until numBins) {
-            totalEnergy += magSpectrum[k]
+        var totalEnergy = referenceTotalEnergy
+        if (totalEnergy <= 1e-6f) {
+            totalEnergy = 1e-6f
+            for (k in 2 until numBins) {
+                totalEnergy += magSpectrum[k]
+            }
+        }
+
+        fun isExcluded(freq: Float): Boolean {
+            if (excludedPitchHz <= 0f) return false
+            val ratio = freq / excludedPitchHz
+            val nearUnison = abs(freq - excludedPitchHz) < excludedPitchHz * 0.12f
+            val nearOctave = abs(ratio - 2f) < 0.12f || abs(ratio - 0.5f) < 0.08f
+            val nearThird = abs(ratio - 3f) < 0.12f || abs(ratio - (1f / 3f)) < 0.06f
+            return nearUnison || nearOctave || nearThird
         }
 
         var bestFreq = 0f
@@ -134,31 +156,12 @@ class PitchAndVoiceprintExtractor(
         // Coarse-to-fine scan over human fundamental range 75..360 Hz
         var freq = 75f
         while (freq <= 360f) {
-            if (excludedPitchHz > 0f) {
-                val ratio = freq / excludedPitchHz
-                val nearUnison = abs(freq - excludedPitchHz) < excludedPitchHz * 0.12f
-                val nearOctave = abs(ratio - 2f) < 0.12f || abs(ratio - 0.5f) < 0.08f
-                if (nearUnison || nearOctave) {
-                    freq += 4f
-                    continue
-                }
+            if (isExcluded(freq)) {
+                freq += 4f
+                continue
             }
 
-            var harmonicSum = 0f
-            var weightSum = 0f
-            val f0Mag = interpolateMagnitude(magSpectrum, freq)
-            for (h in 1..5) {
-                val hf = freq * h
-                if (hf >= sampleRate * 0.46f) break
-                val w = 1f / Math.pow(h.toDouble(), 0.7).toFloat()
-                harmonicSum += w * interpolateMagnitude(magSpectrum, hf)
-                weightSum += w
-            }
-            val meanHarmonic = harmonicSum / weightSum.coerceAtLeast(1f)
-            // Sub-harmonic guard: penalize sub-octaves whose own f0 bin is weak
-            val fundamentalPresence = (f0Mag / (meanHarmonic + 1e-6f)).coerceIn(0f, 1.2f)
-            val score = meanHarmonic * (0.45f + 0.55f * min(1f, fundamentalPresence * 1.4f))
-
+            val score = scorePitchCandidate(magSpectrum, freq)
             if (score > bestScore) {
                 bestScore = score
                 bestFreq = freq
@@ -173,22 +176,12 @@ class PitchAndVoiceprintExtractor(
             var f = (bestFreq - 4f).coerceAtLeast(75f)
             val end = (bestFreq + 4f).coerceAtMost(360f)
             while (f <= end) {
-                var harmonicSum = 0f
-                var weightSum = 0f
-                val f0Mag = interpolateMagnitude(magSpectrum, f)
-                for (h in 1..5) {
-                    val hf = f * h
-                    if (hf >= sampleRate * 0.46f) break
-                    val w = 1f / Math.pow(h.toDouble(), 0.7).toFloat()
-                    harmonicSum += w * interpolateMagnitude(magSpectrum, hf)
-                    weightSum += w
-                }
-                val meanHarmonic = harmonicSum / weightSum.coerceAtLeast(1f)
-                val fundamentalPresence = (f0Mag / (meanHarmonic + 1e-6f)).coerceIn(0f, 1.2f)
-                val score = meanHarmonic * (0.45f + 0.55f * min(1f, fundamentalPresence * 1.4f))
-                if (score > refinedScore) {
-                    refinedScore = score
-                    refinedFreq = f
+                if (!isExcluded(f)) {
+                    val score = scorePitchCandidate(magSpectrum, f)
+                    if (score > refinedScore) {
+                        refinedScore = score
+                        refinedFreq = f
+                    }
                 }
                 f += 1f
             }
@@ -198,6 +191,40 @@ class PitchAndVoiceprintExtractor(
 
         val salience = (bestScore * 6f / totalEnergy).coerceIn(0f, 1f)
         return if (salience < 0.08f) 0f to 0f else bestFreq to salience
+    }
+
+    private fun scorePitchCandidate(magSpectrum: FloatArray, freq: Float): Float {
+        var harmonicSum = 0f
+        var weightSum = 0f
+        var h1 = 0f
+        var h2 = 0f
+        var h3 = 0f
+        var h4 = 0f
+        var h5 = 0f
+        for (h in 1..5) {
+            val hf = freq * h
+            if (hf >= sampleRate * 0.46f) break
+            val mag = interpolateMagnitude(magSpectrum, hf)
+            when (h) {
+                1 -> h1 = mag
+                2 -> h2 = mag
+                3 -> h3 = mag
+                4 -> h4 = mag
+                5 -> h5 = mag
+            }
+            val w = 1f / Math.pow(h.toDouble(), 0.7).toFloat()
+            harmonicSum += w * mag
+            weightSum += w
+        }
+        val meanHarmonic = harmonicSum / weightSum.coerceAtLeast(1f)
+        // Sub-harmonic guard: penalize f/2 and f/3 aliases whose own fundamental and odd harmonics are missing
+        val fundamentalPresence = (h1 / (meanHarmonic + 1e-6f)).coerceIn(0f, 1.2f)
+        val fundamentalFactor = 0.20f + 0.80f * min(1f, fundamentalPresence * 1.45f)
+        val oddMag = h1 + 0.65f * h3 + 0.45f * h5
+        val evenMag = h2 + 0.65f * h4
+        val subOctaveGuard = if (evenMag > 1e-5f && oddMag < 0.35f * evenMag) 0.35f else 1.0f
+        val subTwelfthGuard = if (h3 > 1e-5f && (h1 + h2) < 0.32f * h3) 0.35f else 1.0f
+        return meanHarmonic * fundamentalFactor * subOctaveGuard * subTwelfthGuard
     }
 
     private fun interpolateMagnitude(mag: FloatArray, freqHz: Float): Float {
@@ -267,9 +294,19 @@ class PitchAndVoiceprintExtractor(
         }
         meanLogMel /= numMelBands.toFloat()
 
-        // Cepstral-mean-normalized log-Mel bands make speaker voiceprint robust to volume/distance
-        for (m in 0 until numMelBands) {
-            features[m] = (logMels[m] - meanLogMel) * 0.35f
+        // Cepstral-mean-normalized log-Mel -> liftered DCT-II cepstral shape (features[0..7])
+        // plus 4 coarse vocal-register sub-bands (features[8..11]) for phoneme resilience
+        val centered = FloatArray(numMelBands) { m -> logMels[m] - meanLogMel }
+        for (c in 1..8) {
+            var sum = 0f
+            for (m in 0 until numMelBands) {
+                sum += centered[m] * cos(PI * c * (m + 0.5) / numMelBands.toDouble()).toFloat()
+            }
+            features[c - 1] = sum * (0.24f / sqrt(c.toFloat()))
+        }
+        for (b in 0 until 4) {
+            val base = b * 3
+            features[8 + b] = ((centered[base] + centered[base + 1] + centered[base + 2]) / 3f) * 0.22f
         }
 
         // Rolloff frequency at 85% spectral energy
@@ -285,10 +322,14 @@ class PitchAndVoiceprintExtractor(
             }
         }
 
-        features[12] = if (pitchHz > 0f) ((pitchHz - 75f) / 285f).coerceIn(0f, 1f) * 2.2f else 0.5f
-        features[13] = (spectralCentroidHz / 4000f).coerceIn(0f, 1f)
-        features[14] = (rolloffHz / 7000f).coerceIn(0f, 1f)
-        features[15] = harmonicRatio.coerceIn(0f, 1f)
+        features[12] = if (pitchHz > 0f) {
+            (ln(pitchHz.coerceIn(75f, 360f) / 75f) / ln(360f / 75f)).coerceIn(0f, 1f) * 1.35f
+        } else {
+            0.65f
+        }
+        features[13] = (spectralCentroidHz / 4000f).coerceIn(0f, 1f) * 0.75f
+        features[14] = (rolloffHz / 7000f).coerceIn(0f, 1f) * 0.75f
+        features[15] = harmonicRatio.coerceIn(0f, 1f) * 0.65f
 
         return l2Normalize(features)
     }
@@ -344,6 +385,21 @@ class PitchAndVoiceprintExtractor(
             }
             val denom = sqrt(na * nb)
             return if (denom < 1e-6f) 0f else (dot / denom).coerceIn(-1f, 1f)
+        }
+
+        fun semitoneDistance(pitchA: Float, pitchB: Float): Float {
+            if (pitchA <= 0f || pitchB <= 0f) return Float.MAX_VALUE
+            return (12.0 * abs(ln(pitchA.toDouble() / pitchB.toDouble()) / ln(2.0))).toFloat()
+        }
+
+        fun semitonePitchCompatibility(pitchA: Float, pitchB: Float): Float {
+            if (pitchA <= 0f || pitchB <= 0f) return 0f
+            val semitones = semitoneDistance(pitchA, pitchB)
+            return when {
+                semitones <= 3.5f -> 0.12f * (1f - semitones / 3.5f)
+                semitones <= 6.0f -> -0.14f * ((semitones - 3.5f) / 2.5f)
+                else -> -0.14f - 0.38f * ((semitones - 6.0f) / 5.0f).coerceIn(0f, 1f)
+            }
         }
 
         fun buildHarmonicCombMask(

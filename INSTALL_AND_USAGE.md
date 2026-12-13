@@ -1,11 +1,17 @@
-# Installing & Using Echelon v0.5.2 (Pre-Release) on Google Pixel 11 Pro
+# Installing & Using Echelon v0.5.3 (Pre-Release) on Google Pixel 11 Pro
 
-> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> `v0.5.1` -> **`v0.5.2`** UNPROCESSED mic conditioning, speech-safe ANC, 256-sample VoicePeel alignment & serialized single-SpeechRecognizer ASR). `1.0.0` is reserved for the final release.
+> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> `v0.5.1` -> `v0.5.2` -> **`v0.5.3`** speaker lane tracking, bipartite diarization, sub-harmonic immunity & foreground lock hardening). `1.0.0` is reserved for the final release.
 
 ## 1. Installing / Updating the APK
-1. Download **`Echelon-v0.5.2-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
-2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 8`, installs cleanly over any previous build).
+1. Download **`Echelon-v0.5.3-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
+2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 9`, installs cleanly over any previous build).
 3. Open **Echelon** and grant **Microphone** permission when tapping **Start Live Mic**.
+
+## What's New in `v0.5.3-pixel11pro`
+- **Sub-Harmonic-Safe Pitch & Cepstral Voiceprints (`PitchAndVoiceprintExtractor`)**: Rejects `f/2` and `f/3` sub-harmonic phantom lanes via odd-vs-even harmonic & `f/3` spectral checks, normalizes secondary pitch salience against original spectrum energy, upgrades 16-D voiceprints to liftered DCT-II MFCCs + log-F0, and uses smooth semitone compatibility scoring.
+- **Anti-Clone Multi-Speaker Clustering (`MonoMultiSpeakerSeparator` & `OfflineBatchDecoder`)**: Adds a 3-frame pitch glitch smoother, quality-weighted voiced-anchor clustering, simultaneous overlapping secondary-speaker recovery, iterative post-cluster merging to stop single-speaker clone splits, and decoding for up to 3 distinct speaker stems per batch.
+- **1-to-1 Bipartite Speaker Assignment & Drift-Proof Anchors (`SpeakerRegistry` & `BackgroundBatchProcessor`)**: Prevents same-batch speaker collisions via bipartite best-pair matching (`assignBatchSpeakers`), preserves anchor profiles, keeps stable `Lane N • <descriptor>` numbering and screen ordering (`laneNumber`), pairs Cloud Gemini utterances 1-to-1 with clusters, and shows an `ACTIVE` pill + turn count on active lane cards.
+- **Foreground Pause Hysteresis, True Voice Lock & Pinned-Lane Sync (`RealtimeForegroundIsolator` & `IsolationCoordinator`)**: Holds foreground speaker lock across pauses (`288–768 ms` challenger hysteresis), enforces voice-locked target pitch even without a pinned cluster, and mirrors finalized utterances from focused/pinned speakers back into their lane card.
 
 ## What's New in `v0.5.2-pixel11pro`
 - **UNPROCESSED Mic Gain Conditioning (`MicInputConditioner`)**: Removes sub-55 Hz DC/handling rumble and applies adaptive makeup gain (up to 22x on Pixel `AudioSource.UNPROCESSED`) toward `-17 dBFS` with soft-limiting above `26500` and unity decay below `-68 dBFS`.

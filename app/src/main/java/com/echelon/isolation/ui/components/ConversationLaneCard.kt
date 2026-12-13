@@ -89,11 +89,16 @@ fun ConversationLaneCard(
                 Spacer(modifier = Modifier.width(10.dp))
 
                 Column(modifier = Modifier.weight(1f)) {
+                    val isRecentlyActive = !thread.isPinnedToForeground &&
+                        !thread.isMuted &&
+                        (System.currentTimeMillis() - thread.lastActiveMs) <= 9_500L
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = thread.displayLabel,
                             style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                         if (thread.isPinnedToForeground) {
                             Spacer(modifier = Modifier.width(6.dp))
@@ -103,8 +108,24 @@ fun ConversationLaneCard(
                                 color = AccentTeal,
                                 fontWeight = FontWeight.Bold
                             )
+                        } else if (isRecentlyActive) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(laneColor.copy(alpha = 0.16f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "ACTIVE",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = laneColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
+                    val turns = thread.utterances.size
                     Text(
                         text = buildString {
                             append(thread.topicHint)
@@ -112,10 +133,12 @@ fun ConversationLaneCard(
                                 append(" • ~${thread.meanPitchHz.toInt()} Hz")
                             }
                             append(" • ${thread.signalLevelLabel}")
+                            append(" • $turns turn${if (turns == 1) "" else "s"}")
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary,
-                        maxLines = 1
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
                 }
 

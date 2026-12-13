@@ -61,7 +61,10 @@ class OfflineBatchDecoder(
         }
 
         val results = mutableListOf<OfflineDecodedCluster>()
-        for (cluster in separation.clusters.take(2)) {
+        val candidateClusters = separation.clusters.take(3).filterIndexed { index, c ->
+            index < 2 || (c.activeFrameCount >= 14 && c.acousticClarity >= 0.35f)
+        }
+        for (cluster in candidateClusters) {
             val stemFile = stemFilesByCluster[cluster.localClusterId]
             val normalizedPcm = normalizedStemsByCluster[cluster.localClusterId]
                 ?: AudioGainNormalizer.normalizeSpeechStem(cluster.stemPcm)
@@ -179,9 +182,29 @@ class OfflineBatchDecoder(
     ): List<OfflineDecodedCluster> {
         val simUtterances = simulator.nextSimulatedBackgroundBatch()
         val clusters = separation.clusters
+        val claimedClusterIndices = mutableSetOf<Int>()
 
         return simUtterances.mapIndexed { idx, sim ->
-            val matchedCluster = clusters.getOrNull(idx)
+            var bestClusterIdx = -1
+            var bestPitchDiff = Float.MAX_VALUE
+            for (cIdx in clusters.indices) {
+                if (cIdx in claimedClusterIndices) continue
+                val c = clusters[cIdx]
+                if (c.meanPitchHz > 0f) {
+                    val diff = kotlin.math.abs(c.meanPitchHz - sim.pitchHz)
+                    if (diff <= 55f && diff < bestPitchDiff) {
+                        bestPitchDiff = diff
+                        bestClusterIdx = cIdx
+                    }
+                }
+            }
+            if (bestClusterIdx < 0) {
+                bestClusterIdx = clusters.indices.firstOrNull { it !in claimedClusterIndices } ?: -1
+            }
+            if (bestClusterIdx >= 0) {
+                claimedClusterIndices.add(bestClusterIdx)
+            }
+            val matchedCluster = clusters.getOrNull(bestClusterIdx)
             val stemFile = matchedCluster?.let { stemFilesByCluster[it.localClusterId] }
                 ?: stemFilesByCluster.values.elementAtOrNull(idx)
 
@@ -226,7 +249,7 @@ class OfflineBatchDecoder(
                 overlapSeverity = sim.overlapSeverity,
                 snrDb = snr,
                 meanPitchHz = matchedCluster?.meanPitchHz?.takeIf { it > 0f } ?: sim.pitchHz,
-                voiceprint = matchedCluster?.voiceprint ?: FloatArray(16) { 0.25f },
+                voiceprint = matchedCluster?.voiceprint ?: syntheticVoiceprint(sim.speakerId, sim.pitchHz),
                 isolatedWavPath = stemFile?.absolutePath,
                 startOffsetMs = matchedCluster?.startOffsetMs ?: (idx * 350L),
                 endOffsetMs = matchedCluster?.endOffsetMs ?: ((idx + 1) * 2600L),
@@ -235,6 +258,20 @@ class OfflineBatchDecoder(
                 translatedText = translated
             )
         }
+    }
+
+    private fun syntheticVoiceprint(speakerId: String, pitchHz: Float): FloatArray {
+        val vec = FloatArray(16)
+        val seed = speakerId.hashCode()
+        for (i in 0 until 12) {
+            val angle = ((seed ushr (i % 16)) and 0xFF) * 0.049f + i * 0.37f
+            vec[i] = kotlin.math.cos(angle.toDouble()).toFloat() * 0.25f
+        }
+        vec[12] = ((pitchHz.coerceIn(75f, 360f) - 75f) / 285f) * 1.35f
+        vec[13] = 0.4f
+        vec[14] = 0.4f
+        vec[15] = 0.5f
+        return com.echelon.isolation.dsp.PitchAndVoiceprintExtractor.l2Normalize(vec)
     }
 
     private fun buildHeuristicConfidenceSpans(
@@ -253,10 +290,10 @@ class OfflineBatchDecoder(
     }
 
     private fun vocalRegisterLabel(pitchHz: Float): String = when {
-        pitchHz >= 210f -> "Alto Voice (~${pitchHz.toInt()} Hz)"
-        pitchHz >= 155f -> "Tenor Voice (~${pitchHz.toInt()} Hz)"
-        pitchHz >= 80f -> "Baritone Voice (~${pitchHz.toInt()} Hz)"
-        else -> "Voice Group"
+        pitchHz >= 210f -> "Alto Voice"
+        pitchHz >= 155f -> "Tenor Voice"
+        pitchHz >= 80f -> "Baritone Voice"
+        else -> "Voice"
     }
 
     private fun estimateSignalLevelLabel(snrDb: Float): String = when {

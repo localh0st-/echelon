@@ -48,17 +48,37 @@ class RealtimeForegroundIsolator(
     private var noiseInitialized = false
 
     private var lockedPitchHz: Float = 0f
+    private var trackedForegroundVoiceprint: FloatArray? = null
     @Volatile
     private var pinnedVoiceprint: FloatArray? = null
     @Volatile
     private var pinnedExpectedPitchHz: Float = 0f
+    @Volatile
+    private var isTargetLocked: Boolean = false
+    private var hopsSinceTargetActive: Int = 0
+    private var challengerStreakHops: Int = 0
 
-    fun setPinnedTarget(voiceprint: FloatArray?, expectedPitchHz: Float = 0f) {
-        pinnedVoiceprint = voiceprint?.copyOf()
+    fun setPinnedTarget(
+        voiceprint: FloatArray?,
+        expectedPitchHz: Float = 0f,
+        locked: Boolean = (voiceprint != null || expectedPitchHz > 0f)
+    ) {
+        val validVp = voiceprint?.takeIf { vp -> vp.any { abs(it) > 1e-5f } }?.copyOf()
+        pinnedVoiceprint = validVp
         pinnedExpectedPitchHz = expectedPitchHz
+        isTargetLocked = locked
+        hopsSinceTargetActive = 0
+        challengerStreakHops = 0
+        if (validVp != null) {
+            trackedForegroundVoiceprint = validVp.copyOf()
+        }
         if (expectedPitchHz > 0f) {
             lockedPitchHz = expectedPitchHz
         }
+    }
+
+    fun getTrackedForegroundProfile(): Pair<FloatArray?, Float> {
+        return trackedForegroundVoiceprint?.copyOf() to lockedPitchHz
     }
 
     fun reset() {
@@ -68,8 +88,12 @@ class RealtimeForegroundIsolator(
         noisePsd.fill(1e-4f)
         noiseInitialized = false
         lockedPitchHz = 0f
+        trackedForegroundVoiceprint = null
         pinnedVoiceprint = null
         pinnedExpectedPitchHz = 0f
+        isTargetLocked = false
+        hopsSinceTargetActive = 0
+        challengerStreakHops = 0
     }
 
     fun processHop(hopPcm: ShortArray): IsolatedRealtimeHop {
@@ -90,20 +114,30 @@ class RealtimeForegroundIsolator(
         val features = extractor.extractFrameFeatures(workFrame, mag)
         updateNoiseFloor(mag, features.voicedScore)
 
-        // Choose target foreground pitch (either pinned speaker or strongest active voice)
+        // Choose target foreground pitch (either locked target or dominant foreground with hysteresis)
         val pinned = pinnedVoiceprint
-        val targetPitch = if (pinned != null) {
-            val sim = PitchAndVoiceprintExtractor.cosineSimilarity(features.voiceprint, pinned)
+        val targetPitch = if (isTargetLocked) {
+            val refPitch = if (pinnedExpectedPitchHz > 0f) pinnedExpectedPitchHz else lockedPitchHz
+            val simToPinned = if (pinned != null) {
+                PitchAndVoiceprintExtractor.cosineSimilarity(features.voiceprint, pinned)
+            } else {
+                0f
+            }
+            val matchesPinnedPitch = features.primaryPitchHz > 0f && refPitch > 0f &&
+                PitchAndVoiceprintExtractor.semitoneDistance(features.primaryPitchHz, refPitch) <= 4.5f
             when {
-                sim >= 0.72f && features.primaryPitchHz > 0f -> {
-                    lockedPitchHz = if (lockedPitchHz <= 0f) features.primaryPitchHz
-                    else 0.75f * lockedPitchHz + 0.25f * features.primaryPitchHz
+                features.primaryPitchHz > 0f && (simToPinned >= 0.64f || matchesPinnedPitch) -> {
+                    lockedPitchHz = if (lockedPitchHz <= 0f) {
+                        features.primaryPitchHz
+                    } else {
+                        0.78f * lockedPitchHz + 0.22f * features.primaryPitchHz
+                    }
                     lockedPitchHz
                 }
                 features.secondaryPitchHz > 0f &&
-                    pinnedExpectedPitchHz > 0f &&
-                    abs(features.secondaryPitchHz - pinnedExpectedPitchHz) < pinnedExpectedPitchHz * 0.22f -> {
-                    lockedPitchHz = features.secondaryPitchHz
+                    refPitch > 0f &&
+                    PitchAndVoiceprintExtractor.semitoneDistance(features.secondaryPitchHz, refPitch) <= 4.0f -> {
+                    lockedPitchHz = 0.78f * refPitch + 0.22f * features.secondaryPitchHz
                     lockedPitchHz
                 }
                 pinnedExpectedPitchHz > 0f -> pinnedExpectedPitchHz
@@ -111,11 +145,43 @@ class RealtimeForegroundIsolator(
             }
         } else {
             if (features.primaryPitchHz > 0f && features.voicedScore > 0.30f) {
-                lockedPitchHz = if (lockedPitchHz <= 0f || abs(features.primaryPitchHz - lockedPitchHz) > lockedPitchHz * 0.45f) {
-                    features.primaryPitchHz
+                val currentVp = trackedForegroundVoiceprint
+                val vpMatch = currentVp != null &&
+                    PitchAndVoiceprintExtractor.cosineSimilarity(features.voiceprint, currentVp) >= 0.64f
+                val pitchMatch = lockedPitchHz > 0f &&
+                    PitchAndVoiceprintExtractor.semitoneDistance(features.primaryPitchHz, lockedPitchHz) <= 5.0f
+
+                if (lockedPitchHz <= 0f) {
+                    lockedPitchHz = features.primaryPitchHz
+                    trackedForegroundVoiceprint = features.voiceprint.copyOf()
+                    hopsSinceTargetActive = 0
+                    challengerStreakHops = 0
+                } else if (pitchMatch || vpMatch) {
+                    lockedPitchHz = 0.72f * lockedPitchHz + 0.28f * features.primaryPitchHz
+                    val prevVp = trackedForegroundVoiceprint
+                    if (prevVp == null || prevVp.size != features.voiceprint.size) {
+                        trackedForegroundVoiceprint = features.voiceprint.copyOf()
+                    } else {
+                        val nextVp = FloatArray(prevVp.size) { idx ->
+                            prevVp[idx] * 0.82f + features.voiceprint[idx] * 0.18f
+                        }
+                        trackedForegroundVoiceprint = PitchAndVoiceprintExtractor.l2Normalize(nextVp)
+                    }
+                    hopsSinceTargetActive = 0
+                    challengerStreakHops = 0
                 } else {
-                    0.70f * lockedPitchHz + 0.30f * features.primaryPitchHz
+                    challengerStreakHops++
+                    hopsSinceTargetActive++
+                    if (hopsSinceTargetActive >= 48 || challengerStreakHops >= 18) {
+                        lockedPitchHz = features.primaryPitchHz
+                        trackedForegroundVoiceprint = features.voiceprint.copyOf()
+                        hopsSinceTargetActive = 0
+                        challengerStreakHops = 0
+                    }
                 }
+            } else {
+                hopsSinceTargetActive++
+                challengerStreakHops = (challengerStreakHops - 1).coerceAtLeast(0)
             }
             lockedPitchHz
         }
@@ -153,7 +219,7 @@ class RealtimeForegroundIsolator(
         var bgEnergy = 1e-7f
         var noiseEnergy = 1e-7f
 
-        val useAggressiveComb = overlapDetected || pinned != null
+        val useAggressiveComb = overlapDetected || isTargetLocked || pinned != null
         val wienerBias = if (useAggressiveComb) 1.15f else 0.85f
         val wienerFloor = if (useAggressiveComb) 0.08f else 0.16f
         val voicedWeight = (features.voicedScore * 1.2f).coerceIn(0.15f, 0.88f)

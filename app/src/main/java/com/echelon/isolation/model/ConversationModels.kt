@@ -71,7 +71,8 @@ data class ConversationThread(
     val averageConfidence: Float, // Average word/transcript confidence
     val isPinnedToForeground: Boolean,
     val isMuted: Boolean,
-    val lastActiveMs: Long
+    val lastActiveMs: Long,
+    val laneNumber: Int = 1
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -88,7 +89,8 @@ data class ConversationThread(
             averageConfidence == other.averageConfidence &&
             isPinnedToForeground == other.isPinnedToForeground &&
             isMuted == other.isMuted &&
-            lastActiveMs == other.lastActiveMs
+            lastActiveMs == other.lastActiveMs &&
+            laneNumber == other.laneNumber
     }
 
     override fun hashCode(): Int {
@@ -105,6 +107,7 @@ data class ConversationThread(
         result = 31 * result + isPinnedToForeground.hashCode()
         result = 31 * result + isMuted.hashCode()
         result = 31 * result + lastActiveMs.hashCode()
+        result = 31 * result + laneNumber
         return result
     }
 }

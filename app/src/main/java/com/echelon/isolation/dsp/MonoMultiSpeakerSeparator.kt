@@ -44,29 +44,63 @@ class MonoMultiSpeakerSeparator(
 
     private class MutableCluster(
         val centroid: FloatArray,
-        var pitchSum: Float,
-        var count: Int,
+        var totalWeight: Float = 0f,
+        var weightedPitchSum: Float = 0f,
+        var pitchWeight: Float = 0f,
+        var count: Int = 0,
+        var lastFrameIdx: Int = -100,
         val frameIndices: MutableList<Int> = mutableListOf(),
-        val framePitches: MutableList<Float> = mutableListOf(),
         var overlapFrames: Int = 0
     ) {
-        fun addFrame(frameIdx: Int, voiceprint: FloatArray, pitchHz: Float, isOverlap: Boolean) {
-            val weight = 1f / (count + 1)
+        fun addFrame(
+            frameIdx: Int,
+            voiceprint: FloatArray,
+            pitchHz: Float,
+            qualityWeight: Float,
+            isOverlap: Boolean
+        ) {
+            val w = qualityWeight.coerceAtLeast(0.05f)
+            val nextTotal = totalWeight + w
+            val alpha = w / nextTotal
             for (i in centroid.indices) {
-                centroid[i] = centroid[i] * (1f - weight) + voiceprint[i] * weight
+                centroid[i] = centroid[i] * (1f - alpha) + voiceprint[i] * alpha
             }
+            totalWeight = nextTotal
             val normalized = PitchAndVoiceprintExtractor.l2Normalize(centroid)
             System.arraycopy(normalized, 0, centroid, 0, centroid.size)
             if (pitchHz > 0f) {
-                pitchSum += pitchHz
-                framePitches.add(pitchHz)
+                weightedPitchSum += pitchHz * w
+                pitchWeight += w
             }
             count++
+            if (frameIdx > lastFrameIdx) {
+                lastFrameIdx = frameIdx
+            }
             frameIndices.add(frameIdx)
             if (isOverlap) overlapFrames++
         }
 
-        fun meanPitch(): Float = if (framePitches.isEmpty()) 0f else pitchSum / framePitches.size
+        fun meanPitch(): Float = if (pitchWeight <= 1e-6f) 0f else weightedPitchSum / pitchWeight
+
+        fun mergeFrom(other: MutableCluster) {
+            val wSelf = totalWeight.coerceAtLeast(0.05f)
+            val wOther = other.totalWeight.coerceAtLeast(0.05f)
+            val combinedTotal = wSelf + wOther
+            for (i in centroid.indices) {
+                centroid[i] = (centroid[i] * wSelf + other.centroid[i] * wOther) / combinedTotal
+            }
+            val normalized = PitchAndVoiceprintExtractor.l2Normalize(centroid)
+            System.arraycopy(normalized, 0, centroid, 0, centroid.size)
+            totalWeight = combinedTotal
+            weightedPitchSum += other.weightedPitchSum
+            pitchWeight += other.pitchWeight
+            val mergedIndices = (frameIndices + other.frameIndices).distinct().sorted()
+            frameIndices.clear()
+            frameIndices.addAll(mergedIndices)
+            count = frameIndices.size
+            lastFrameIdx = maxOf(lastFrameIdx, other.lastFrameIdx)
+            overlapFrames += other.overlapFrames
+        }
     }
 
     fun separateBatch(
@@ -124,6 +158,32 @@ class MonoMultiSpeakerSeparator(
             )
         }
 
+        // 3-frame median-like pitch glitch smoother
+        for (t in 1 until numFrames - 1) {
+            val fPrev = frames[t - 1]
+            val fCur = frames[t]
+            val fNext = frames[t + 1]
+            val pPrev = fPrev.features.primaryPitchHz
+            val pCur = fCur.features.primaryPitchHz
+            val pNext = fNext.features.primaryPitchHz
+            if (pPrev > 0f && pCur > 0f && pNext > 0f) {
+                val prevNextDist = PitchAndVoiceprintExtractor.semitoneDistance(pPrev, pNext)
+                val smoothedPitch = 0.5f * (pPrev + pNext)
+                val curDist = PitchAndVoiceprintExtractor.semitoneDistance(pCur, smoothedPitch)
+                if (prevNextDist <= 3.5f && curDist > 6.0f) {
+                    val vpCopy = fCur.features.voiceprint.copyOf()
+                    vpCopy[12] = 0.5f * (fPrev.features.voiceprint[12] + fNext.features.voiceprint[12])
+                    val normalizedVp = PitchAndVoiceprintExtractor.l2Normalize(vpCopy)
+                    frames[t] = fCur.copy(
+                        features = fCur.features.copy(
+                            primaryPitchHz = smoothedPitch,
+                            voiceprint = normalizedVp
+                        )
+                    )
+                }
+            }
+        }
+
         val sortedRms = rmsList.sortedArray()
         val unvoicedRms = frames
             .filter { it.features.primarySalience < 0.14f && it.features.voicedScore < 0.30f }
@@ -161,48 +221,191 @@ class MonoMultiSpeakerSeparator(
             )
         }
 
-        // Cluster active frames by 16-D voiceprint similarity + pitch separation
+        // Stage A: Cluster voiced anchor frames by 16-D voiceprint similarity + smooth semitone compatibility
         val clusters = mutableListOf<MutableCluster>()
-        for (sf in speechFrames) {
-            val vp = sf.features.voiceprint
-            val pitch = sf.features.primaryPitchHz
-            var bestIdx = -1
-            var bestScore = Float.NEGATIVE_INFINITY
+        val voicedAnchors = speechFrames.filter {
+            it.features.primaryPitchHz > 0f && it.features.voicedScore >= 0.26f && it.features.primarySalience >= 0.12f
+        }
+        val unvoicedOrWeak = speechFrames.filterNot {
+            it.features.primaryPitchHz > 0f && it.features.voicedScore >= 0.26f && it.features.primarySalience >= 0.12f
+        }
 
-            for (cIdx in clusters.indices) {
-                val cluster = clusters[cIdx]
-                val sim = PitchAndVoiceprintExtractor.cosineSimilarity(vp, cluster.centroid)
-                val meanP = cluster.meanPitch()
-                val pitchCompat = if (pitch > 0f && meanP > 0f) {
-                    val relDiff = abs(pitch - meanP) / maxOf(pitch, meanP)
-                    if (relDiff > 0.26f) -0.45f else 0.10f * (1f - relDiff)
-                } else {
-                    0f
+        if (voicedAnchors.isNotEmpty()) {
+            for (sf in voicedAnchors) {
+                val vp = sf.features.voiceprint
+                val pitch = sf.features.primaryPitchHz
+                val snrWeight = ((sf.features.rmsDb - noiseFloorDb) / 18f).coerceIn(0.25f, 1.0f)
+                val qualityWeight = sf.features.voicedScore * snrWeight * (if (sf.isOverlap) 0.45f else 1.0f)
+
+                var bestIdx = -1
+                var bestScore = Float.NEGATIVE_INFINITY
+
+                for (cIdx in clusters.indices) {
+                    val cluster = clusters[cIdx]
+                    val sim = PitchAndVoiceprintExtractor.cosineSimilarity(vp, cluster.centroid)
+                    val meanP = cluster.meanPitch()
+                    val pitchCompat = PitchAndVoiceprintExtractor.semitonePitchCompatibility(pitch, meanP)
+                    val continuityBonus = if (
+                        sf.index - cluster.lastFrameIdx <= 14 &&
+                        meanP > 0f &&
+                        PitchAndVoiceprintExtractor.semitoneDistance(pitch, meanP) <= 5.0f
+                    ) {
+                        0.08f
+                    } else {
+                        0f
+                    }
+                    val combined = sim + pitchCompat + continuityBonus
+                    if (combined > bestScore) {
+                        bestScore = combined
+                        bestIdx = cIdx
+                    }
                 }
-                val combined = sim + pitchCompat
-                if (combined > bestScore) {
-                    bestScore = combined
-                    bestIdx = cIdx
+
+                if (bestIdx >= 0 && bestScore >= 0.66f) {
+                    clusters[bestIdx].addFrame(sf.index, vp, pitch, qualityWeight, sf.isOverlap)
+                } else if (clusters.size < 6) {
+                    val mc = MutableCluster(centroid = FloatArray(vp.size))
+                    mc.addFrame(sf.index, vp, pitch, qualityWeight, sf.isOverlap)
+                    clusters.add(mc)
+                } else if (bestIdx >= 0) {
+                    clusters[bestIdx].addFrame(sf.index, vp, pitch, qualityWeight, sf.isOverlap)
                 }
             }
 
-            if (bestIdx >= 0 && bestScore >= 0.74f) {
-                clusters[bestIdx].addFrame(sf.index, vp, pitch, sf.isOverlap)
-            } else if (clusters.size < 4) {
-                val mc = MutableCluster(
-                    centroid = vp.copyOf(),
-                    pitchSum = 0f,
-                    count = 0
+            // Stage B: Attach weak/unvoiced speech frames without shifting cluster pitch or centroid
+            if (clusters.isNotEmpty()) {
+                for (sf in unvoicedOrWeak) {
+                    var bestIdx = 0
+                    var bestScore = Float.NEGATIVE_INFINITY
+                    for (cIdx in clusters.indices) {
+                        val cluster = clusters[cIdx]
+                        val sim = PitchAndVoiceprintExtractor.cosineSimilarity(sf.features.voiceprint, cluster.centroid)
+                        var minDist = 999
+                        for (idx in cluster.frameIndices) {
+                            val d = abs(idx - sf.index)
+                            if (d < minDist) minDist = d
+                        }
+                        val temporalBonus = if (minDist <= 16) 0.18f * (1f - minDist / 16f) else 0f
+                        val score = sim + temporalBonus
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestIdx = cIdx
+                        }
+                    }
+                    clusters[bestIdx].addFrame(
+                        frameIdx = sf.index,
+                        voiceprint = sf.features.voiceprint,
+                        pitchHz = 0f,
+                        qualityWeight = 0.12f,
+                        isOverlap = sf.isOverlap
+                    )
+                }
+            }
+        } else {
+            val fallbackCluster = MutableCluster(centroid = FloatArray(16))
+            for (sf in speechFrames) {
+                fallbackCluster.addFrame(
+                    frameIdx = sf.index,
+                    voiceprint = sf.features.voiceprint,
+                    pitchHz = sf.features.primaryPitchHz,
+                    qualityWeight = 0.25f,
+                    isOverlap = sf.isOverlap
                 )
-                mc.addFrame(sf.index, vp, pitch, sf.isOverlap)
-                clusters.add(mc)
-            } else if (bestIdx >= 0) {
-                clusters[bestIdx].addFrame(sf.index, vp, pitch, sf.isOverlap)
+            }
+            clusters.add(fallbackCluster)
+        }
+
+        // Stage C: Recover simultaneous secondary speakers hidden beneath a louder primary speaker
+        val secondaryCandidates = speechFrames.filter { sf ->
+            sf.isOverlap &&
+                sf.features.secondaryPitchHz > 0f &&
+                sf.features.secondarySalience >= 0.16f &&
+                clusters.none { c ->
+                    c.meanPitch() > 0f &&
+                        PitchAndVoiceprintExtractor.semitoneDistance(sf.features.secondaryPitchHz, c.meanPitch()) <= 5.0f
+                }
+        }
+        val secBuckets = mutableListOf<MutableList<AnalyzedFrame>>()
+        for (sf in secondaryCandidates) {
+            val match = secBuckets.firstOrNull { bucket ->
+                val avgP = bucket.map { it.features.secondaryPitchHz }.average().toFloat()
+                PitchAndVoiceprintExtractor.semitoneDistance(sf.features.secondaryPitchHz, avgP) <= 4.0f
+            }
+            if (match != null) {
+                match.add(sf)
+            } else if (secBuckets.size < 4) {
+                secBuckets.add(mutableListOf(sf))
+            }
+        }
+        val secondaryClusters = HashSet<MutableCluster>()
+        for (bucket in secBuckets) {
+            if (bucket.size >= 6 && clusters.size < 6) {
+                val avgSecPitch = bucket.map { it.features.secondaryPitchHz }.average().toFloat()
+                val secComb = PitchAndVoiceprintExtractor.buildHarmonicCombMask(
+                    pitchHz = avgSecPitch,
+                    numBins = stft.numBins,
+                    sampleRate = sampleRate,
+                    frameSize = frameSize,
+                    bandwidthHz = 28f
+                )
+                val secCluster = MutableCluster(centroid = FloatArray(16))
+                val workMag = FloatArray(stft.numBins)
+                val zeroFrame = FloatArray(frameSize)
+                for (sf in bucket) {
+                    for (k in 0 until stft.numBins) {
+                        workMag[k] = sf.mag[k] * secComb[k]
+                    }
+                    val secFeat = extractor.extractFrameFeatures(zeroFrame, workMag)
+                    secCluster.addFrame(
+                        frameIdx = sf.index,
+                        voiceprint = secFeat.voiceprint,
+                        pitchHz = sf.features.secondaryPitchHz,
+                        qualityWeight = (sf.features.secondarySalience * 1.4f).coerceIn(0.25f, 0.85f),
+                        isOverlap = true
+                    )
+                }
+                clusters.add(secCluster)
+                secondaryClusters.add(secCluster)
             }
         }
 
-        // Keep meaningful clusters (>= 5 frames ~80ms)
-        val validClusters = clusters.filter { it.count >= 5 }.sortedByDescending { it.count }
+        // Stage D: Iterative post-cluster merge to eliminate phoneme/intonation clone splitting
+        var mergedAny = true
+        while (mergedAny && clusters.size > 1) {
+            mergedAny = false
+            var bestI = -1
+            var bestJ = -1
+            var bestPairScore = Float.NEGATIVE_INFINITY
+            for (i in 0 until clusters.size) {
+                for (j in i + 1 until clusters.size) {
+                    val ci = clusters[i]
+                    val cj = clusters[j]
+                    val pitchDist = PitchAndVoiceprintExtractor.semitoneDistance(ci.meanPitch(), cj.meanPitch())
+                    val canMergePitch = ci.meanPitch() <= 0f || cj.meanPitch() <= 0f || pitchDist <= 4.5f
+                    if (!canMergePitch) continue
+                    val mergeScore = PitchAndVoiceprintExtractor.cosineSimilarity(ci.centroid, cj.centroid) +
+                        PitchAndVoiceprintExtractor.semitonePitchCompatibility(ci.meanPitch(), cj.meanPitch())
+                    if ((mergeScore >= 0.68f || pitchDist <= 2.8f) && mergeScore > bestPairScore) {
+                        bestPairScore = mergeScore
+                        bestI = i
+                        bestJ = j
+                    }
+                }
+            }
+            if (bestI >= 0 && bestJ > bestI) {
+                val survivor = clusters[bestI]
+                val absorbed = clusters.removeAt(bestJ)
+                survivor.mergeFrom(absorbed)
+                secondaryClusters.remove(absorbed)
+                mergedAny = true
+            }
+        }
+
+        // Keep meaningful clusters (>= 6 frames ~96ms), capped to top 3 distinct speakers
+        val validClusters = clusters
+            .filter { it.count >= 6 }
+            .sortedByDescending { it.count }
+            .take(3)
         if (validClusters.isEmpty()) {
             return BatchSeparationResult(
                 clusters = emptyList(),
@@ -223,9 +426,21 @@ class MonoMultiSpeakerSeparator(
             )
         }
 
+        // Assign primary clusters first so primary ownership is preserved on simultaneous overlaps
         for (cIdx in validClusters.indices) {
-            for (fIdx in validClusters[cIdx].frameIndices) {
-                frameOwnership[fIdx] = cIdx
+            if (!secondaryClusters.contains(validClusters[cIdx])) {
+                for (fIdx in validClusters[cIdx].frameIndices) {
+                    frameOwnership[fIdx] = cIdx
+                }
+            }
+        }
+        for (cIdx in validClusters.indices) {
+            if (secondaryClusters.contains(validClusters[cIdx])) {
+                for (fIdx in validClusters[cIdx].frameIndices) {
+                    if (frameOwnership[fIdx] == -1) {
+                        frameOwnership[fIdx] = cIdx
+                    }
+                }
             }
         }
 

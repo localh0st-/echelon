@@ -258,7 +258,7 @@ class IsolationCoordinator(private val context: Context) {
             isSimulationProvider = { false },
             recentForegroundProvider = {
                 val live = _foregroundState.value
-                (live.finalizedLines.takeLast(2).map { it.text } + live.liveText).joinToString(" ")
+                (live.finalizedLines.takeLast(4).map { it.text } + live.liveText).joinToString(" ")
             },
             onBackgroundUtteranceAdded = { label, topic, colorIdx, utterance ->
                 appendTranscriptHistoryEntry(
@@ -318,7 +318,7 @@ class IsolationCoordinator(private val context: Context) {
             isSimulationProvider = { true },
             recentForegroundProvider = {
                 val live = _foregroundState.value
-                (live.finalizedLines.takeLast(2).map { it.text } + live.liveText).joinToString(" ")
+                (live.finalizedLines.takeLast(4).map { it.text } + live.liveText).joinToString(" ")
             },
             onBackgroundUtteranceAdded = { label, topic, colorIdx, utterance ->
                 appendTranscriptHistoryEntry(
@@ -558,6 +558,9 @@ class IsolationCoordinator(private val context: Context) {
                 isForeground = true
             )
         )
+        batchProcessor.getPinnedSpeakerId()?.let { pinnedId ->
+            batchProcessor.mirrorForegroundUtteranceToPinnedLane(pinnedId, utterance)
+        }
 
         // Translate foreground utterance asynchronously if spoken language != target language
         val curSettings = _settings.value
@@ -638,6 +641,9 @@ class IsolationCoordinator(private val context: Context) {
                 isForeground = true
             )
         )
+        batchProcessor.getPinnedSpeakerId()?.let { pinnedId ->
+            batchProcessor.mirrorForegroundUtteranceToPinnedLane(pinnedId, adjusted)
+        }
     }
 
     private fun appendTranscriptHistoryEntry(entry: TranscriptLogEntry) {
@@ -668,13 +674,14 @@ class IsolationCoordinator(private val context: Context) {
     fun toggleVoiceLock() {
         val currentlyLocked = _foregroundState.value.isVoiceLocked
         if (currentlyLocked) {
-            foregroundIsolator.setPinnedTarget(null, 0f)
+            foregroundIsolator.setPinnedTarget(null, 0f, locked = false)
             batchProcessor.setPinnedSpeaker(null)
             _foregroundState.update { it.copy(isVoiceLocked = false, lockedSpeakerLabel = null) }
             singleMicEngine.updateMicDirection(_settings.value.micDirectionPreset, isForegroundLocked = false)
         } else {
-            val pitch = latestPitchHz.takeIf { it > 0f } ?: 140f
-            foregroundIsolator.setPinnedTarget(null, pitch)
+            val (vp, trackedPitch) = foregroundIsolator.getTrackedForegroundProfile()
+            val pitch = trackedPitch.takeIf { it > 0f } ?: latestPitchHz.takeIf { it > 0f } ?: 140f
+            foregroundIsolator.setPinnedTarget(vp, pitch, locked = true)
             _foregroundState.update {
                 it.copy(
                     isVoiceLocked = true,
@@ -688,13 +695,13 @@ class IsolationCoordinator(private val context: Context) {
     fun promoteThreadToForeground(speakerId: String) {
         val currentPinned = backgroundThreads.value.firstOrNull { it.isPinnedToForeground }
         if (currentPinned?.speakerId == speakerId) {
-            foregroundIsolator.setPinnedTarget(null, 0f)
+            foregroundIsolator.setPinnedTarget(null, 0f, locked = false)
             batchProcessor.setPinnedSpeaker(null)
             _foregroundState.update { it.copy(isVoiceLocked = false, lockedSpeakerLabel = null) }
             singleMicEngine.updateMicDirection(_settings.value.micDirectionPreset, isForegroundLocked = false)
         } else {
             val thread = batchProcessor.setPinnedSpeaker(speakerId) ?: return
-            foregroundIsolator.setPinnedTarget(thread.voiceprint, thread.meanPitchHz)
+            foregroundIsolator.setPinnedTarget(thread.voiceprint, thread.meanPitchHz, locked = true)
             _foregroundState.update {
                 it.copy(
                     isVoiceLocked = true,
