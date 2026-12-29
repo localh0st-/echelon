@@ -31,7 +31,8 @@ data class OfflineDecodedCluster(
     val endOffsetMs: Long,
     val decoderSource: DecoderSource,
     val detectedLanguage: String? = null,
-    val translatedText: String? = null
+    val translatedText: String? = null,
+    val simultaneousVoices: Int = 1
 )
 
 class OfflineBatchDecoder(
@@ -49,7 +50,8 @@ class OfflineBatchDecoder(
         enableTranslation: Boolean,
         targetLanguageCode: String,
         apiKey: String,
-        preferredModel: String
+        preferredModel: String,
+        clustersToDecode: List<SeparatedSpeakerCluster>? = null
     ): List<OfflineDecodedCluster> {
         if (isSimulationMode) {
             return decodeSimulatedBatch(
@@ -61,13 +63,18 @@ class OfflineBatchDecoder(
         }
 
         val results = mutableListOf<OfflineDecodedCluster>()
-        val candidateClusters = separation.clusters.take(3).filterIndexed { index, c ->
+        val candidateClusters = clustersToDecode ?: separation.clusters.take(3).filterIndexed { index, c ->
             index < 2 || (c.activeFrameCount >= 14 && c.acousticClarity >= 0.35f)
         }
         for (cluster in candidateClusters) {
             val stemFile = stemFilesByCluster[cluster.localClusterId]
             val normalizedPcm = normalizedStemsByCluster[cluster.localClusterId]
                 ?: AudioGainNormalizer.normalizeSpeechStem(cluster.stemPcm)
+            val simVoices = if (cluster.overlapSeverity != OverlapSeverity.NONE) {
+                maxOf(2, minOf(3, separation.clusters.size))
+            } else {
+                1
+            }
 
             // Tier 1: Tensor G6 AICore Gemini Nano v4
             val nanoText = if (useGeminiNano && nanoSpeechEngine.isAvailable.value) {
@@ -114,7 +121,8 @@ class OfflineBatchDecoder(
                         endOffsetMs = cluster.endOffsetMs,
                         decoderSource = DecoderSource.GEMINI_NANO_TENSOR,
                         detectedLanguage = tr.detectedLanguage,
-                        translatedText = tr.translatedText
+                        translatedText = tr.translatedText,
+                        simultaneousVoices = simVoices
                     )
                 )
                 continue
@@ -166,7 +174,8 @@ class OfflineBatchDecoder(
                         endOffsetMs = cluster.endOffsetMs,
                         decoderSource = DecoderSource.ON_DEVICE_LIVE,
                         detectedLanguage = tr.detectedLanguage,
-                        translatedText = tr.translatedText
+                        translatedText = tr.translatedText,
+                        simultaneousVoices = simVoices
                     )
                 )
             }

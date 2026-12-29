@@ -63,14 +63,14 @@ class MicInputConditioner(
             if (desiredGain > safePeakGain) {
                 desiredGain = safePeakGain
             }
-            // Fast attack prevents clipping on sudden loud speech; slow release avoids pumping
+            // Fast release prevents clipping on loud speech; brisk onset attack catches opening syllables (~50ms)
             smoothedGain = if (desiredGain < smoothedGain) {
-                0.75f * smoothedGain + 0.25f * desiredGain
+                0.65f * smoothedGain + 0.35f * desiredGain
             } else {
-                0.96f * smoothedGain + 0.04f * desiredGain
+                0.78f * smoothedGain + 0.22f * desiredGain
             }
         } else {
-            // Gently decay toward unity in quiet silence so thermal floor isn't boosted into hiss
+            // Gently decay toward unity in deep silence so thermal floor isn't boosted into hiss
             smoothedGain = (0.97f * smoothedGain + 0.03f * 1.0f).coerceAtLeast(1.0f)
         }
 

@@ -29,16 +29,21 @@ class RealtimeForegroundTranscriber(
     @Volatile
     private var isSimulating = false
 
+    @Volatile
+    private var nanoTurnActive = false
+
     fun start(
         scope: CoroutineScope,
         useGeminiNano: Boolean,
         isSimulationMode: Boolean,
         onPartialText: (text: String, asrConfidence: Float?) -> Unit,
-        onFinalText: (text: String, spans: List<DecodedSpan>, asrConfidence: Float?) -> Unit
+        onFinalText: (text: String, spans: List<DecodedSpan>, asrConfidence: Float?) -> Unit,
+        onSpeechTurnStarted: () -> Unit = {}
     ) {
         stop()
         isRunning = true
         isSimulating = isSimulationMode
+        nanoTurnActive = false
 
         if (isSimulationMode) {
             usingNanoPipe = false
@@ -48,8 +53,15 @@ class RealtimeForegroundTranscriber(
         if (useGeminiNano && nanoSpeechEngine.isAvailable.value) {
             val started = nanoSpeechEngine.startForegroundPcmStream(
                 scope = scope,
-                onPartial = { text -> onPartialText(text, null) },
+                onPartial = { text ->
+                    if (!nanoTurnActive) {
+                        nanoTurnActive = true
+                        onSpeechTurnStarted()
+                    }
+                    onPartialText(text, null)
+                },
                 onFinal = { text, conf ->
+                    nanoTurnActive = false
                     onFinalText(
                         text,
                         listOf(DecodedSpan(text, conf, isAiDecoded = false)),
@@ -58,8 +70,9 @@ class RealtimeForegroundTranscriber(
                 },
                 onFallbackRequired = {
                     if (isRunning) {
+                        nanoTurnActive = false
                         usingNanoPipe = false
-                        startPlatformPipeFallback(scope, onPartialText, onFinalText)
+                        startPlatformPipeFallback(scope, onPartialText, onFinalText, onSpeechTurnStarted)
                     }
                 }
             )
@@ -70,18 +83,20 @@ class RealtimeForegroundTranscriber(
         }
 
         usingNanoPipe = false
-        startPlatformPipeFallback(scope, onPartialText, onFinalText)
+        startPlatformPipeFallback(scope, onPartialText, onFinalText, onSpeechTurnStarted)
     }
 
     private fun startPlatformPipeFallback(
         scope: CoroutineScope,
         onPartialText: (text: String, asrConfidence: Float?) -> Unit,
-        onFinalText: (text: String, spans: List<DecodedSpan>, asrConfidence: Float?) -> Unit
+        onFinalText: (text: String, spans: List<DecodedSpan>, asrConfidence: Float?) -> Unit,
+        onSpeechTurnStarted: () -> Unit
     ) {
         platformPcmTranscriber.startForegroundPcmPipeStream(
             scope = scope,
             onPartial = { text -> onPartialText(text, null) },
-            onFinal = { text, spans, conf -> onFinalText(text, spans, conf) }
+            onFinal = { text, spans, conf -> onFinalText(text, spans, conf) },
+            onSpeechTurnStarted = onSpeechTurnStarted
         )
     }
 

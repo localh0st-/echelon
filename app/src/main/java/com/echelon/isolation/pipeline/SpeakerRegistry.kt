@@ -18,7 +18,9 @@ data class BatchSpeakerCandidate(
     val voiceprint: FloatArray,
     val pitchHz: Float,
     val preferredId: String? = null,
-    val qualityWeight: Float = 1.0f
+    val qualityWeight: Float = 1.0f,
+    val startOffsetMs: Long = 0L,
+    val endOffsetMs: Long = 1000L
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -26,7 +28,9 @@ data class BatchSpeakerCandidate(
         return voiceprint.contentEquals(other.voiceprint) &&
             pitchHz == other.pitchHz &&
             preferredId == other.preferredId &&
-            qualityWeight == other.qualityWeight
+            qualityWeight == other.qualityWeight &&
+            startOffsetMs == other.startOffsetMs &&
+            endOffsetMs == other.endOffsetMs
     }
 
     override fun hashCode(): Int {
@@ -34,6 +38,8 @@ data class BatchSpeakerCandidate(
         result = 31 * result + pitchHz.hashCode()
         result = 31 * result + (preferredId?.hashCode() ?: 0)
         result = 31 * result + qualityWeight.hashCode()
+        result = 31 * result + startOffsetMs.hashCode()
+        result = 31 * result + endOffsetMs.hashCode()
         return result
     }
 }
@@ -81,7 +87,7 @@ class SpeakerRegistry {
         pitchHz: Float,
         preferredId: String? = null,
         excludedSpeakerIds: Set<String> = emptySet(),
-        similarityThreshold: Float = 0.68f
+        similarityThreshold: Float = 0.66f
     ): String {
         if (!preferredId.isNullOrBlank() && preferredId.startsWith("SIM_") && entries.containsKey(preferredId)) {
             return preferredId
@@ -112,13 +118,29 @@ class SpeakerRegistry {
     @Synchronized
     fun assignBatchSpeakers(
         candidates: List<BatchSpeakerCandidate>,
-        similarityThreshold: Float = 0.68f
+        similarityThreshold: Float = 0.66f
     ): List<String> {
         if (candidates.isEmpty()) return emptyList()
         val nowMs = System.currentTimeMillis()
         val result = arrayOfNulls<String>(candidates.size)
         val claimedEntries = mutableSetOf<String>()
+        val claimedIntervalsByEntry = HashMap<String, MutableList<Pair<Long, Long>>>()
         val unassignedIndices = mutableListOf<Int>()
+
+        fun recordClaim(entryId: String, cand: BatchSpeakerCandidate) {
+            claimedEntries.add(entryId)
+            claimedIntervalsByEntry.getOrPut(entryId) { mutableListOf() }
+                .add(cand.startOffsetMs to cand.endOffsetMs)
+        }
+
+        fun overlapsClaimedInterval(entryId: String, cand: BatchSpeakerCandidate): Boolean {
+            val intervals = claimedIntervalsByEntry[entryId] ?: return false
+            for ((s, e) in intervals) {
+                val overlapMs = minOf(e, cand.endOffsetMs) - maxOf(s, cand.startOffsetMs)
+                if (overlapMs > 320L) return true
+            }
+            return false
+        }
 
         // 1. Deterministic simulation lanes always map directly to their fixed IDs
         for (i in candidates.indices) {
@@ -131,13 +153,13 @@ class SpeakerRegistry {
                     similarityThreshold = similarityThreshold
                 )
                 result[i] = assigned
-                claimedEntries.add(assigned)
+                recordClaim(assigned, candidates[i])
             } else {
                 unassignedIndices.add(i)
             }
         }
 
-        // 2. Bipartite greedy best-pair matching ensures two simultaneous batch clusters cannot collide
+        // 2. Bipartite greedy best-pair matching ensures simultaneous batch clusters never collide
         while (unassignedIndices.isNotEmpty()) {
             var bestCandPos = -1
             var bestEntryId: String? = null
@@ -168,14 +190,46 @@ class SpeakerRegistry {
                     alpha = (0.25f * cand.qualityWeight.coerceIn(0.3f, 1.0f))
                 )
                 result[cIdx] = bestEntryId
-                claimedEntries.add(bestEntryId)
+                recordClaim(bestEntryId, cand)
             } else {
                 break
             }
         }
 
-        // 3. Allocate remaining speakers, recycling stale 1-turn fragments or respecting max lane cap
+        // 2b. Consolidate non-overlapping sequential turns in the same batch that belong to an already-claimed speaker
+        val remainingAfterConsolidation = mutableListOf<Int>()
         for (cIdx in unassignedIndices) {
+            val cand = candidates[cIdx]
+            var bestSameSpeakerId: String? = null
+            var bestSameScore = Float.NEGATIVE_INFINITY
+            for ((id, entry) in entries) {
+                if (overlapsClaimedInterval(id, cand)) continue
+                val refPitch = if (entry.anchorPitchHz > 0f && entry.meanPitchHz > 0f) {
+                    0.5f * (entry.anchorPitchHz + entry.meanPitchHz)
+                } else {
+                    maxOf(entry.meanPitchHz, entry.anchorPitchHz)
+                }
+                val pitchClose = cand.pitchHz <= 0f || refPitch <= 0f ||
+                    PitchAndVoiceprintExtractor.semitoneDistance(cand.pitchHz, refPitch) <= 5.5f
+                if (!pitchClose) continue
+                val score = computeMatchScore(entry, cand.voiceprint, cand.pitchHz, cand.preferredId, nowMs)
+                if (score >= similarityThreshold + 0.06f && score > bestSameScore) {
+                    bestSameScore = score
+                    bestSameSpeakerId = id
+                }
+            }
+            if (bestSameSpeakerId != null) {
+                val entry = entries[bestSameSpeakerId]!!
+                blendIncomingProfile(entry, cand.voiceprint, cand.pitchHz, alpha = 0.18f)
+                result[cIdx] = bestSameSpeakerId
+                recordClaim(bestSameSpeakerId, cand)
+            } else {
+                remainingAfterConsolidation.add(cIdx)
+            }
+        }
+
+        // 3. Allocate genuinely new speakers, recycling stale 1-turn fragments or respecting max lane cap
+        for (cIdx in remainingAfterConsolidation) {
             val cand = candidates[cIdx]
             if (entries.size >= MAX_ACTIVE_SPEAKER_LANES) {
                 var bestUnclaimedId: String? = null
@@ -200,25 +254,25 @@ class SpeakerRegistry {
                     .minByOrNull { it.value.lastActiveMs }
                     ?.key
 
-                if (staleFragmentId != null && (bestUnclaimedId == null || bestRelaxedScore < 0.62f)) {
+                if (staleFragmentId != null && (bestUnclaimedId == null || bestRelaxedScore < 0.60f)) {
                     entries.remove(staleFragmentId)
                     val created = createSpeakerEntry(cand.voiceprint, cand.pitchHz, cand.preferredId)
                     result[cIdx] = created.speakerId
-                    claimedEntries.add(created.speakerId)
+                    recordClaim(created.speakerId, cand)
                 } else if (bestUnclaimedId != null) {
                     val entry = entries[bestUnclaimedId]!!
                     blendIncomingProfile(entry, cand.voiceprint, cand.pitchHz, alpha = 0.20f)
                     result[cIdx] = bestUnclaimedId
-                    claimedEntries.add(bestUnclaimedId)
+                    recordClaim(bestUnclaimedId, cand)
                 } else {
                     val created = createSpeakerEntry(cand.voiceprint, cand.pitchHz, cand.preferredId)
                     result[cIdx] = created.speakerId
-                    claimedEntries.add(created.speakerId)
+                    recordClaim(created.speakerId, cand)
                 }
             } else {
                 val created = createSpeakerEntry(cand.voiceprint, cand.pitchHz, cand.preferredId)
                 result[cIdx] = created.speakerId
-                claimedEntries.add(created.speakerId)
+                recordClaim(created.speakerId, cand)
             }
         }
 
@@ -237,25 +291,6 @@ class SpeakerRegistry {
     ) {
         val existing = entries[speakerId]
         val entry = if (existing != null) {
-            if (speakerId.startsWith("SIM_")) {
-                if (!displayLabel.isNullOrBlank()) {
-                    existing.displayLabel = displayLabel
-                }
-            } else {
-                val incomingClean = cleanDescriptor(displayLabel)
-                val currentClean = cleanDescriptor(existing.displayLabel)
-                val isGenericCurrent = currentClean.isBlank() ||
-                    currentClean == "Voice" ||
-                    currentClean == "Voice Group" ||
-                    currentClean.startsWith("Isolated voice") ||
-                    existing.displayLabel.startsWith("Conversation ") ||
-                    existing.displayLabel.startsWith("Speaker ")
-                val isRegisterOnlyCurrent = currentClean in listOf("Alto Voice", "Tenor Voice", "Baritone Voice")
-                val isIncomingRegisterOnly = incomingClean in listOf("Voice", "Voice Group", "Alto Voice", "Tenor Voice", "Baritone Voice")
-                if (incomingClean.isNotBlank() && (isGenericCurrent || (isRegisterOnlyCurrent && !isIncomingRegisterOnly))) {
-                    existing.displayLabel = formatLaneLabel(existing.laneNumber, incomingClean)
-                }
-            }
             if (!topicHint.isNullOrBlank()) {
                 existing.topicHint = topicHint
             }
@@ -293,6 +328,35 @@ class SpeakerRegistry {
                     if (updateAnchor) {
                         blendVoiceprint(existing.anchorVoiceprint, voiceprint, 0.10f)
                     }
+                }
+            }
+
+            if (speakerId.startsWith("SIM_")) {
+                if (!displayLabel.isNullOrBlank()) {
+                    existing.displayLabel = displayLabel
+                }
+            } else {
+                val incomingClean = cleanDescriptor(displayLabel)
+                val currentClean = cleanDescriptor(existing.displayLabel)
+                val registerNames = setOf("Voice", "Voice Group", "Alto Voice", "Tenor Voice", "Baritone Voice")
+                val isGenericCurrent = currentClean.isBlank() ||
+                    currentClean == "Voice" ||
+                    currentClean == "Voice Group" ||
+                    currentClean.startsWith("Isolated voice") ||
+                    existing.displayLabel.startsWith("Conversation ") ||
+                    existing.displayLabel.startsWith("Speaker ")
+                val isRegisterOnlyCurrent = currentClean in registerNames
+                val isIncomingRegisterOnly = incomingClean in registerNames
+                if (incomingClean.isNotBlank() && (isGenericCurrent || (isRegisterOnlyCurrent && !isIncomingRegisterOnly))) {
+                    existing.displayLabel = formatLaneLabel(existing.laneNumber, incomingClean)
+                } else if (isGenericCurrent || (isRegisterOnlyCurrent && incomingClean.isBlank())) {
+                    val regFromPitch = when {
+                        existing.meanPitchHz >= 210f -> "Alto Voice"
+                        existing.meanPitchHz >= 155f -> "Tenor Voice"
+                        existing.meanPitchHz >= 80f -> "Baritone Voice"
+                        else -> "Voice"
+                    }
+                    existing.displayLabel = formatLaneLabel(existing.laneNumber, regFromPitch)
                 }
             }
             existing
@@ -389,12 +453,16 @@ class SpeakerRegistry {
         val entryValid = entry.voiceprint.any { abs(it) > 1e-5f }
         val sim = if (incomingValid && entryValid) {
             val anchorValid = entry.anchorVoiceprint.any { abs(it) > 1e-5f }
-            val currentSim = PitchAndVoiceprintExtractor.cosineSimilarity(voiceprint, entry.voiceprint)
+            val currentFull = PitchAndVoiceprintExtractor.cosineSimilarity(voiceprint, entry.voiceprint)
+            val currentTimbre = PitchAndVoiceprintExtractor.cepstralTimbreSimilarity(voiceprint, entry.voiceprint)
+            val currentBlended = 0.55f * currentFull + 0.45f * currentTimbre
             if (anchorValid) {
-                val anchorSim = PitchAndVoiceprintExtractor.cosineSimilarity(voiceprint, entry.anchorVoiceprint)
-                maxOf(currentSim, 0.97f * anchorSim)
+                val anchorFull = PitchAndVoiceprintExtractor.cosineSimilarity(voiceprint, entry.anchorVoiceprint)
+                val anchorTimbre = PitchAndVoiceprintExtractor.cepstralTimbreSimilarity(voiceprint, entry.anchorVoiceprint)
+                val anchorBlended = 0.55f * anchorFull + 0.45f * anchorTimbre
+                maxOf(currentBlended, 0.98f * anchorBlended)
             } else {
-                currentSim
+                currentBlended
             }
         } else {
             0.62f
@@ -405,7 +473,7 @@ class SpeakerRegistry {
             maxOf(entry.meanPitchHz, entry.anchorPitchHz)
         }
         val pitchCompat = PitchAndVoiceprintExtractor.semitonePitchCompatibility(pitchHz, refPitch)
-        val recencyBonus = if (nowMs - entry.lastActiveMs <= 25_000L) 0.04f else 0f
+        val recencyBonus = if (nowMs - entry.lastActiveMs <= 30_000L) 0.04f else 0f
         val preferredBonus = if (
             !preferredId.isNullOrBlank() &&
             preferredId == entry.speakerId &&

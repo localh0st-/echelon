@@ -1,11 +1,19 @@
-# Installing & Using Echelon v0.5.3 (Pre-Release) on Google Pixel 11 Pro
+# Installing & Using Echelon v0.6.0 (Pre-Release) on Google Pixel 11 Pro
 
-> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> `v0.5.1` -> `v0.5.2` -> **`v0.5.3`** speaker lane tracking, bipartite diarization, sub-harmonic immunity & foreground lock hardening). `1.0.0` is reserved for the final release.
+> **Versioning**: Active pre-release builds use `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> `v0.5.1` -> `v0.5.2` -> `v0.5.3` -> **`v0.6.0`** pure overlap detection & high-recall multi-voice transcription). `1.0.0` is reserved for the final release.
 
 ## 1. Installing / Updating the APK
-1. Download **`Echelon-v0.5.3-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
-2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 9`, installs cleanly over any previous build).
+1. Download **`Echelon-v0.6.0-pixel11pro.apk`** from this Google Drive folder onto your Pixel 11 Pro.
+2. Tap the APK in **Files** or **Downloads** and tap **Install** / **Update** (`versionCode = 10`, installs cleanly over any previous build).
 3. Open **Echelon** and grant **Microphone** permission when tapping **Start Live Mic**.
+
+## What's New in `v0.6.0-pixel11pro`
+- **Pure Overlap Detection & Clean Speech-to-Text Default**: Audio-altering enhancements (Song Lookup/Inverse Wave, ANC Blind Fallback, Voice Peel, Venue Music Simulation, and Auto-Translation) now default **OFF** using fresh `v0.6` preference keys so upgrading resets them cleanly while preserving your encrypted API key and quota settings.
+- **Clean, Unmodified Audio Path to ASR (`IsolationCoordinator` & `MicInputConditioner`)**: Removes comb-notching, Wiener masking, bleed-cluster dropping, and foreground attenuation gates from the speech-to-text path. Keeps a warm `6x` baseline gain with brisk `~80 ms` speech-onset ramp on Pixel `UNPROCESSED` mic audio so opening syllables aren't missed.
+- **Non-Destructive Multi-Cue `OverlapAndSpeakerAnalyzer`**: Tracks simultaneous dual harmonic combs (with super-/sub-harmonic guards), a `640 ms` rolling cross-talk tracker, and a `32.7 s` timestamped ring buffer to display live `1 VOICE • NO OVERLAP`, `OVERLAP • 2 VOICES (~128 + ~224 Hz)`, or `3 VOICES` readouts with zero audio distortion.
+- **Lossless Pipe Buffering & Unified Speaker Lanes (`PlatformPcmSpeechTranscriber`, `BackgroundBatchProcessor`, `SpeakerRegistry`)**: Expands pause/recycle buffering to `12.8 s`, gates pipe writes on `onReadyForSpeech`, flushes in-flight partials before pauses, skips stem interruption on clean solo speech, and routes live + batch + Gemini utterances into one unified `SpeakerRegistry` with replayable clean `.wav` clips.
+- **Intelligibility-Preserving Competing-Harmonic Notching (`MonoMultiSpeakerSeparator`)**: Replaces narrow harmonic comb synthesis with smoothed `±4`-frame raised-cosine envelopes and competing-only `<2800 Hz` notches so consonants stay crisp for ASR.
+- **Simplified Dashboard & Sharpened Gemini Overlap Prompt**: Hides the Song/Inverse-Wave card unless an optional enhancement is toggled ON, upgrades the top card into the **Live Overlap & Speech Monitor**, displays multi-voice overlap badges across cards, and focuses `GeminiOverlapDecoder` on verbatim recall across every overlapping speaker.
 
 ## What's New in `v0.5.3-pixel11pro`
 - **Sub-Harmonic-Safe Pitch & Cepstral Voiceprints (`PitchAndVoiceprintExtractor`)**: Rejects `f/2` and `f/3` sub-harmonic phantom lanes via odd-vs-even harmonic & `f/3` spectral checks, normalizes secondary pitch salience against original spectrum energy, upgrades 16-D voiceprints to liftered DCT-II MFCCs + log-F0, and uses smooth semitone compatibility scoring.

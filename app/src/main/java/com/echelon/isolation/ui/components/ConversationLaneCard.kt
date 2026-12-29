@@ -255,11 +255,12 @@ fun ConversationLaneCard(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = uttColor
                                     )
-                                    if (utterance.overlapSeverity != OverlapSeverity.NONE) {
+                                    if (utterance.overlapSeverity != OverlapSeverity.NONE || utterance.simultaneousVoices >= 2) {
+                                        val voices = maxOf(2, utterance.simultaneousVoices)
                                         Text(
-                                            text = "Overlap: ${utterance.overlapSeverity.name.lowercase()}",
+                                            text = "Overlap: ${utterance.overlapSeverity.name.lowercase()} • $voices voices",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = TextSecondary
+                                            color = if (voices >= 3) ConfAiViolet else TextSecondary
                                         )
                                     }
                                     Text(

@@ -261,11 +261,11 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                             fontWeight = FontWeight.Bold
                         )
                         val modeLabel = when {
-                            captureMode == CaptureMode.CROWD_SIMULATOR -> "Crowd Simulator Transcribing"
-                            captureMode == CaptureMode.IMPORTING_FILE -> "Transcribing Imported WAV Audio…"
-                            settings.isCloudApiActive -> "Hybrid Gemini AI + Speech Pipe ASR"
-                            hardwareProfile.isGeminiNanoAvailable -> "On-Device Gemini Nano v4 + Speech Pipe"
-                            else -> "On-Device Pixel Speech Pipe ASR"
+                            captureMode == CaptureMode.CROWD_SIMULATOR -> "Crowd Simulator • Overlap Detection"
+                            captureMode == CaptureMode.IMPORTING_FILE -> "Analyzing Overlaps & Transcribing WAV…"
+                            settings.isCloudApiActive -> "Hybrid Gemini AI + Clean Overlap ASR"
+                            hardwareProfile.isGeminiNanoAvailable -> "On-Device Gemini Nano v4 + Clean Overlap ASR"
+                            else -> "On-Device Pure Overlap & Multi-Voice ASR"
                         }
                         val modeColor = when {
                             captureMode == CaptureMode.CROWD_SIMULATOR -> ConfAiViolet
@@ -404,16 +404,18 @@ fun IsolationDashboardScreen(viewModel: EchelonViewModel) {
                 )
             }
 
-            item(key = "song_inverse_card") {
-                SongAndInverseWaveCard(
-                    state = inverseState,
-                    settings = settings,
-                    captureMode = captureMode,
-                    onIdentifyAndReClean = { viewModel.triggerPostHocSongLookupAndReClean() },
-                    onToggleAncFallback = { viewModel.toggleAncFallback() },
-                    onToggleVoicePeel = { viewModel.toggleVoicePeel() },
-                    onToggleSimulatedUnmatched = { viewModel.toggleSimulatedUnmatchedSong() }
-                )
+            if (settings.enableSongLookupAndCancel || settings.enableAncFallback || settings.enableVoicePeel) {
+                item(key = "song_inverse_card") {
+                    SongAndInverseWaveCard(
+                        state = inverseState,
+                        settings = settings,
+                        captureMode = captureMode,
+                        onIdentifyAndReClean = { viewModel.triggerPostHocSongLookupAndReClean() },
+                        onToggleAncFallback = { viewModel.toggleAncFallback() },
+                        onToggleVoicePeel = { viewModel.toggleVoicePeel() },
+                        onToggleSimulatedUnmatched = { viewModel.toggleSimulatedUnmatchedSong() }
+                    )
+                }
             }
 
             item(key = "batch_header") {
@@ -535,20 +537,20 @@ private fun EmptyTranscriptionCard(
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 text = when (captureMode) {
-                    CaptureMode.STOPPED -> "Ready to Transcribe Audio"
-                    CaptureMode.IMPORTING_FILE -> "Separating & Transcribing Audio File…"
-                    else -> "Listening & Transcribing Speech…"
+                    CaptureMode.STOPPED -> "Ready for Multi-Voice Overlap Detection"
+                    CaptureMode.IMPORTING_FILE -> "Detecting Overlaps & Transcribing WAV…"
+                    else -> "Listening for Overlapping Voices…"
                 },
                 style = MaterialTheme.typography.titleMedium
             )
             Text(
                 text = when (captureMode) {
                     CaptureMode.STOPPED ->
-                        "Tap Start Live Mic to transcribe live foreground & surrounding conversations, tap Sim Crowd for a live multi-speaker demo, or tap the audio file icon to transcribe a .WAV recording."
+                        "Tap Start Live Mic for clean, unmodified speech-to-text with real-time overlap detection, tap Sim Crowd for a multi-speaker demo, or tap the audio file icon to analyze a .WAV recording."
                     CaptureMode.IMPORTING_FILE ->
-                        "Separating voices and running speech-to-text across each speaker stem…"
+                        "Clustering overlapping voices and transcribing each speaker stem…"
                     else ->
-                        "Live foreground words appear in the top card immediately, and separated background transcriptions post every ${effectiveIntervalSec}s."
+                        "Live speech posts immediately to the top monitor and its Speaker Lane; overlapping voices are recovered every ${effectiveIntervalSec}s."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = TextSecondary

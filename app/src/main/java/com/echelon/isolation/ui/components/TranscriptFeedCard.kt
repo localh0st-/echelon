@@ -203,9 +203,11 @@ fun TranscriptFeedCard(
                             color = ConfHighEmerald,
                             fontStyle = FontStyle.Normal
                         )
-                    } else if (utterance.overlapSeverity != OverlapSeverity.NONE) {
+                    }
+                    if (utterance.overlapSeverity != OverlapSeverity.NONE || utterance.simultaneousVoices >= 2) {
+                        val voices = maxOf(2, utterance.simultaneousVoices)
                         Text(
-                            text = "• Overlap: ${utterance.overlapSeverity.name.lowercase()}",
+                            text = "• Overlap: ${utterance.overlapSeverity.name.lowercase()} • $voices voices",
                             style = MaterialTheme.typography.labelSmall,
                             color = TextSecondary
                         )

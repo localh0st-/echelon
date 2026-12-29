@@ -46,12 +46,12 @@ class SecurePreferences(private val context: Context) {
             preferUnprocessedAudio = prefs.getBoolean(KEY_UNPROCESSED_AUDIO, true),
             useGeminiNanoOnDevice = prefs.getBoolean(KEY_USE_GEMINI_NANO, true),
             micDirectionPreset = preset,
-            enableSongLookupAndCancel = prefs.getBoolean(KEY_SONG_CANCEL, true),
-            enableAncFallback = prefs.getBoolean(KEY_ANC_FALLBACK, true),
-            enableVoicePeel = prefs.getBoolean(KEY_VOICE_PEEL, true),
-            simulateVenueMusic = prefs.getBoolean(KEY_SIM_MUSIC, true),
+            enableSongLookupAndCancel = prefs.getBoolean(KEY_SONG_CANCEL, false),
+            enableAncFallback = prefs.getBoolean(KEY_ANC_FALLBACK, false),
+            enableVoicePeel = prefs.getBoolean(KEY_VOICE_PEEL, false),
+            simulateVenueMusic = prefs.getBoolean(KEY_SIM_MUSIC, false),
             simulateUnmatchedSong = prefs.getBoolean(KEY_SIM_UNMATCHED, false),
-            enableTranslation = prefs.getBoolean(KEY_TRANSLATION, true),
+            enableTranslation = prefs.getBoolean(KEY_TRANSLATION, false),
             targetLanguageCode = prefs.getString(KEY_TARGET_LANG, "en") ?: "en",
             showOriginalWithTranslation = prefs.getBoolean(KEY_SHOW_ORIGINAL, true)
         )
@@ -189,12 +189,12 @@ class SecurePreferences(private val context: Context) {
         private const val KEY_UNPROCESSED_AUDIO = "prefer_unprocessed_audio"
         private const val KEY_USE_GEMINI_NANO = "use_gemini_nano"
         private const val KEY_MIC_DIRECTION = "mic_direction"
-        private const val KEY_SONG_CANCEL = "enable_song_cancel"
-        private const val KEY_ANC_FALLBACK = "enable_anc_fallback"
-        private const val KEY_VOICE_PEEL = "enable_voice_peel"
-        private const val KEY_SIM_MUSIC = "simulate_venue_music"
+        private const val KEY_SONG_CANCEL = "v06_enable_song_cancel"
+        private const val KEY_ANC_FALLBACK = "v06_enable_anc_fallback"
+        private const val KEY_VOICE_PEEL = "v06_enable_voice_peel"
+        private const val KEY_SIM_MUSIC = "v06_simulate_venue_music"
         private const val KEY_SIM_UNMATCHED = "simulate_unmatched_song"
-        private const val KEY_TRANSLATION = "enable_translation"
+        private const val KEY_TRANSLATION = "v06_enable_translation"
         private const val KEY_TARGET_LANG = "target_language_code"
         private const val KEY_SHOW_ORIGINAL = "show_original_with_translation"
     }

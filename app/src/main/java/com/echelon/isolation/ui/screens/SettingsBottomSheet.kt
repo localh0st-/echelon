@@ -500,9 +500,14 @@ fun SettingsBottomSheet(
             HorizontalDivider(color = HairlineBorder)
 
             Text(
-                text = "Song Lookup & Inverse Wave Isolation",
+                text = "Optional Audio Enhancements (Off by Default for Max Accuracy)",
                 style = MaterialTheme.typography.titleMedium,
                 color = AccentTeal
+            )
+            Text(
+                text = "By default, Echelon feeds clean, unmodified conditioned speech to ASR for maximum overlapping voice recall. Turn these on only to experiment with music cancellation or voice peeling.",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextSecondary
             )
 
             SettingSwitchRow(

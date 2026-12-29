@@ -55,7 +55,8 @@ data class DecodedUtterance(
     val decoderSource: DecoderSource,
     val detectedLanguage: String? = null,
     val translatedText: String? = null,
-    val inverseWaveCleanedDb: Float = 0f
+    val inverseWaveCleanedDb: Float = 0f,
+    val simultaneousVoices: Int = 1
 )
 
 data class ConversationThread(
@@ -137,7 +138,11 @@ data class ForegroundLiveState(
     val acousticSnrDb: Float = 0f,
     val levelDb: Float = -60f,
     val dominantPitchHz: Float = 0f,
+    val secondaryPitchHz: Float = 0f,
     val overlapDetected: Boolean = false,
+    val simultaneousVoiceCount: Int = 0,
+    val activeVoicePitchesHz: List<Float> = emptyList(),
+    val lastAttributedLaneLabel: String? = null,
     val isVoiceLocked: Boolean = false,
     val lockedSpeakerLabel: String? = null,
     val activeDecoderLabel: String = "Standby"
@@ -159,12 +164,12 @@ data class AppSettings(
     val preferUnprocessedAudio: Boolean = true,
     val useGeminiNanoOnDevice: Boolean = true,
     val micDirectionPreset: MicDirectionPreset = MicDirectionPreset.AWAY_FACING_CROWD,
-    val enableSongLookupAndCancel: Boolean = true,
-    val enableAncFallback: Boolean = true,
-    val enableVoicePeel: Boolean = true,
-    val simulateVenueMusic: Boolean = true,
+    val enableSongLookupAndCancel: Boolean = false,
+    val enableAncFallback: Boolean = false,
+    val enableVoicePeel: Boolean = false,
+    val simulateVenueMusic: Boolean = false,
     val simulateUnmatchedSong: Boolean = false,
-    val enableTranslation: Boolean = true,
+    val enableTranslation: Boolean = false,
     val targetLanguageCode: String = "en",
     val showOriginalWithTranslation: Boolean = true
 ) {

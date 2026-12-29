@@ -48,7 +48,9 @@ class MonoMultiSpeakerSeparator(
         var weightedPitchSum: Float = 0f,
         var pitchWeight: Float = 0f,
         var count: Int = 0,
+        var firstFrameIdx: Int = Int.MAX_VALUE,
         var lastFrameIdx: Int = -100,
+        var lastPitchHz: Float = 0f,
         val frameIndices: MutableList<Int> = mutableListOf(),
         var overlapFrames: Int = 0
     ) {
@@ -71,8 +73,12 @@ class MonoMultiSpeakerSeparator(
             if (pitchHz > 0f) {
                 weightedPitchSum += pitchHz * w
                 pitchWeight += w
+                lastPitchHz = pitchHz
             }
             count++
+            if (frameIdx < firstFrameIdx) {
+                firstFrameIdx = frameIdx
+            }
             if (frameIdx > lastFrameIdx) {
                 lastFrameIdx = frameIdx
             }
@@ -98,6 +104,10 @@ class MonoMultiSpeakerSeparator(
             frameIndices.clear()
             frameIndices.addAll(mergedIndices)
             count = frameIndices.size
+            firstFrameIdx = minOf(firstFrameIdx, other.firstFrameIdx)
+            if (other.lastFrameIdx >= lastFrameIdx && other.lastPitchHz > 0f) {
+                lastPitchHz = other.lastPitchHz
+            }
             lastFrameIdx = maxOf(lastFrameIdx, other.lastFrameIdx)
             overlapFrames += other.overlapFrames
         }
@@ -170,7 +180,7 @@ class MonoMultiSpeakerSeparator(
                 val prevNextDist = PitchAndVoiceprintExtractor.semitoneDistance(pPrev, pNext)
                 val smoothedPitch = 0.5f * (pPrev + pNext)
                 val curDist = PitchAndVoiceprintExtractor.semitoneDistance(pCur, smoothedPitch)
-                if (prevNextDist <= 3.5f && curDist > 6.0f) {
+                if (prevNextDist <= 3.5f && curDist > 5.0f) {
                     val vpCopy = fCur.features.voiceprint.copyOf()
                     vpCopy[12] = 0.5f * (fPrev.features.voiceprint[12] + fNext.features.voiceprint[12])
                     val normalizedVp = PitchAndVoiceprintExtractor.l2Normalize(vpCopy)
@@ -221,7 +231,8 @@ class MonoMultiSpeakerSeparator(
             )
         }
 
-        // Stage A: Cluster voiced anchor frames by 16-D voiceprint similarity + smooth semitone compatibility
+        // Stage A1: Link contiguous voiced frames with smooth local pitch steps into phrase-level VoicedTracks
+        // so natural rising/falling sentence intonation & vowel changes stay bound to one speaker
         val clusters = mutableListOf<MutableCluster>()
         val voicedAnchors = speechFrames.filter {
             it.features.primaryPitchHz > 0f && it.features.voicedScore >= 0.26f && it.features.primarySalience >= 0.12f
@@ -231,44 +242,74 @@ class MonoMultiSpeakerSeparator(
         }
 
         if (voicedAnchors.isNotEmpty()) {
+            val tracks = mutableListOf<MutableCluster>()
+            var activeTrack: MutableCluster? = null
+
             for (sf in voicedAnchors) {
                 val vp = sf.features.voiceprint
                 val pitch = sf.features.primaryPitchHz
                 val snrWeight = ((sf.features.rmsDb - noiseFloorDb) / 18f).coerceIn(0.25f, 1.0f)
                 val qualityWeight = sf.features.voicedScore * snrWeight * (if (sf.isOverlap) 0.45f else 1.0f)
 
+                val cur = activeTrack
+                val canContinueTrack = cur != null &&
+                    !sf.isOverlap &&
+                    (sf.index - cur.lastFrameIdx) <= 6 &&
+                    PitchAndVoiceprintExtractor.semitoneDistance(pitch, cur.lastPitchHz) <= 3.5f &&
+                    PitchAndVoiceprintExtractor.semitoneDistance(pitch, cur.meanPitch()) <= 8.5f
+
+                if (canContinueTrack && cur != null) {
+                    cur.addFrame(sf.index, vp, pitch, qualityWeight, sf.isOverlap)
+                } else {
+                    val nextTrack = MutableCluster(centroid = FloatArray(vp.size))
+                    nextTrack.addFrame(sf.index, vp, pitch, qualityWeight, sf.isOverlap)
+                    tracks.add(nextTrack)
+                    activeTrack = if (sf.isOverlap) null else nextTrack
+                }
+            }
+
+            // Stage A2: Seed clusters from multi-frame voiced tracks first (>= 3 frames), then attach short tracks
+            val orderedTracks = tracks.filter { it.count >= 3 } + tracks.filter { it.count < 3 }
+            for (track in orderedTracks) {
                 var bestIdx = -1
                 var bestScore = Float.NEGATIVE_INFINITY
+                val trackPitch = track.meanPitch()
 
                 for (cIdx in clusters.indices) {
                     val cluster = clusters[cIdx]
-                    val sim = PitchAndVoiceprintExtractor.cosineSimilarity(vp, cluster.centroid)
+                    val fullSim = PitchAndVoiceprintExtractor.cosineSimilarity(track.centroid, cluster.centroid)
+                    val timbreSim = PitchAndVoiceprintExtractor.cepstralTimbreSimilarity(track.centroid, cluster.centroid)
+                    val blendedSim = 0.55f * fullSim + 0.45f * timbreSim
                     val meanP = cluster.meanPitch()
-                    val pitchCompat = PitchAndVoiceprintExtractor.semitonePitchCompatibility(pitch, meanP)
+                    val pitchCompat = PitchAndVoiceprintExtractor.semitonePitchCompatibility(trackPitch, meanP)
+                    val gap = minOf(
+                        abs(track.firstFrameIdx - cluster.lastFrameIdx),
+                        abs(cluster.firstFrameIdx - track.lastFrameIdx)
+                    )
                     val continuityBonus = if (
-                        sf.index - cluster.lastFrameIdx <= 14 &&
+                        gap <= 20 &&
                         meanP > 0f &&
-                        PitchAndVoiceprintExtractor.semitoneDistance(pitch, meanP) <= 5.0f
+                        PitchAndVoiceprintExtractor.semitoneDistance(trackPitch, meanP) <= 6.0f
                     ) {
                         0.08f
                     } else {
                         0f
                     }
-                    val combined = sim + pitchCompat + continuityBonus
+                    val combined = blendedSim + pitchCompat + continuityBonus
                     if (combined > bestScore) {
                         bestScore = combined
                         bestIdx = cIdx
                     }
                 }
 
-                if (bestIdx >= 0 && bestScore >= 0.66f) {
-                    clusters[bestIdx].addFrame(sf.index, vp, pitch, qualityWeight, sf.isOverlap)
+                if (bestIdx >= 0 && (bestScore >= 0.64f || (track.count < 3 && bestScore >= 0.52f))) {
+                    clusters[bestIdx].mergeFrom(track)
                 } else if (clusters.size < 6) {
-                    val mc = MutableCluster(centroid = FloatArray(vp.size))
-                    mc.addFrame(sf.index, vp, pitch, qualityWeight, sf.isOverlap)
-                    clusters.add(mc)
+                    val copy = MutableCluster(centroid = FloatArray(track.centroid.size))
+                    copy.mergeFrom(track)
+                    clusters.add(copy)
                 } else if (bestIdx >= 0) {
-                    clusters[bestIdx].addFrame(sf.index, vp, pitch, qualityWeight, sf.isOverlap)
+                    clusters[bestIdx].mergeFrom(track)
                 }
             }
 
@@ -279,13 +320,13 @@ class MonoMultiSpeakerSeparator(
                     var bestScore = Float.NEGATIVE_INFINITY
                     for (cIdx in clusters.indices) {
                         val cluster = clusters[cIdx]
-                        val sim = PitchAndVoiceprintExtractor.cosineSimilarity(sf.features.voiceprint, cluster.centroid)
+                        val sim = PitchAndVoiceprintExtractor.cepstralTimbreSimilarity(sf.features.voiceprint, cluster.centroid)
                         var minDist = 999
                         for (idx in cluster.frameIndices) {
                             val d = abs(idx - sf.index)
                             if (d < minDist) minDist = d
                         }
-                        val temporalBonus = if (minDist <= 16) 0.18f * (1f - minDist / 16f) else 0f
+                        val temporalBonus = if (minDist <= 16) 0.22f * (1f - minDist / 16f) else 0f
                         val score = sim + temporalBonus
                         if (score > bestScore) {
                             bestScore = score
@@ -296,7 +337,7 @@ class MonoMultiSpeakerSeparator(
                         frameIdx = sf.index,
                         voiceprint = sf.features.voiceprint,
                         pitchHz = 0f,
-                        qualityWeight = 0.12f,
+                        qualityWeight = 0.08f,
                         isOverlap = sf.isOverlap
                     )
                 }
@@ -319,10 +360,10 @@ class MonoMultiSpeakerSeparator(
         val secondaryCandidates = speechFrames.filter { sf ->
             sf.isOverlap &&
                 sf.features.secondaryPitchHz > 0f &&
-                sf.features.secondarySalience >= 0.16f &&
+                sf.features.secondarySalience >= 0.17f &&
                 clusters.none { c ->
                     c.meanPitch() > 0f &&
-                        PitchAndVoiceprintExtractor.semitoneDistance(sf.features.secondaryPitchHz, c.meanPitch()) <= 5.0f
+                        PitchAndVoiceprintExtractor.semitoneDistance(sf.features.secondaryPitchHz, c.meanPitch()) <= 5.5f
                 }
         }
         val secBuckets = mutableListOf<MutableList<AnalyzedFrame>>()
@@ -339,7 +380,7 @@ class MonoMultiSpeakerSeparator(
         }
         val secondaryClusters = HashSet<MutableCluster>()
         for (bucket in secBuckets) {
-            if (bucket.size >= 6 && clusters.size < 6) {
+            if (bucket.size >= 10 && clusters.size < 6) {
                 val avgSecPitch = bucket.map { it.features.secondaryPitchHz }.average().toFloat()
                 val secComb = PitchAndVoiceprintExtractor.buildHarmonicCombMask(
                     pitchHz = avgSecPitch,
@@ -369,7 +410,21 @@ class MonoMultiSpeakerSeparator(
             }
         }
 
-        // Stage D: Iterative post-cluster merge to eliminate phoneme/intonation clone splitting
+        fun computeCoOccurrenceRatio(a: MutableCluster, b: MutableCluster): Float {
+            val (small, large) = if (a.count <= b.count) a to b else b to a
+            if (small.count == 0) return 0f
+            val largeSet = large.frameIndices.toHashSet()
+            var concurrent = 0
+            for (idx in small.frameIndices) {
+                val nearOther = (-2..2).any { d -> (idx + d) in largeSet }
+                if (nearOther || frames[idx].isOverlap) {
+                    concurrent++
+                }
+            }
+            return concurrent.toFloat() / small.count.toFloat()
+        }
+
+        // Stage D: Iterative post-cluster consolidation (eliminates clone splits & single-speaker prosody splits)
         var mergedAny = true
         while (mergedAny && clusters.size > 1) {
             mergedAny = false
@@ -381,12 +436,28 @@ class MonoMultiSpeakerSeparator(
                     val ci = clusters[i]
                     val cj = clusters[j]
                     val pitchDist = PitchAndVoiceprintExtractor.semitoneDistance(ci.meanPitch(), cj.meanPitch())
-                    val canMergePitch = ci.meanPitch() <= 0f || cj.meanPitch() <= 0f || pitchDist <= 4.5f
-                    if (!canMergePitch) continue
-                    val mergeScore = PitchAndVoiceprintExtractor.cosineSimilarity(ci.centroid, cj.centroid) +
-                        PitchAndVoiceprintExtractor.semitonePitchCompatibility(ci.meanPitch(), cj.meanPitch())
-                    if ((mergeScore >= 0.68f || pitchDist <= 2.8f) && mergeScore > bestPairScore) {
-                        bestPairScore = mergeScore
+                    val fullSim = PitchAndVoiceprintExtractor.cosineSimilarity(ci.centroid, cj.centroid)
+                    val timbreSim = PitchAndVoiceprintExtractor.cepstralTimbreSimilarity(ci.centroid, cj.centroid)
+                    val pitchCompat = PitchAndVoiceprintExtractor.semitonePitchCompatibility(ci.meanPitch(), cj.meanPitch())
+                    val blendedMergeScore = 0.55f * fullSim + 0.45f * timbreSim + pitchCompat
+                    val coOccur = computeCoOccurrenceRatio(ci, cj)
+                    val isSecPair = secondaryClusters.contains(ci) || secondaryClusters.contains(cj)
+                    val minCount = minOf(ci.count, cj.count)
+
+                    val closePitchMerge = (ci.meanPitch() <= 0f || cj.meanPitch() <= 0f || pitchDist <= 5.0f) &&
+                        (blendedMergeScore >= 0.65f || (pitchDist <= 3.0f && !isSecPair))
+                    val prosodicSameSpeakerMerge = !isSecPair &&
+                        coOccur < 0.18f &&
+                        pitchDist <= 8.0f &&
+                        timbreSim >= 0.72f
+                    val minorTailMerge = !isSecPair &&
+                        minCount < 14 &&
+                        coOccur < 0.22f &&
+                        pitchDist <= 8.5f &&
+                        timbreSim >= 0.60f
+
+                    if ((closePitchMerge || prosodicSameSpeakerMerge || minorTailMerge) && blendedMergeScore > bestPairScore) {
+                        bestPairScore = blendedMergeScore
                         bestI = i
                         bestJ = j
                     }
@@ -401,9 +472,9 @@ class MonoMultiSpeakerSeparator(
             }
         }
 
-        // Keep meaningful clusters (>= 6 frames ~96ms), capped to top 3 distinct speakers
+        // Keep meaningful clusters (>= 8 frames ~128ms), capped to top 3 distinct speakers
         val validClusters = clusters
-            .filter { it.count >= 6 }
+            .filter { it.count >= 8 }
             .sortedByDescending { it.count }
             .take(3)
         if (validClusters.isEmpty()) {
@@ -469,6 +540,38 @@ class MonoMultiSpeakerSeparator(
         val hopDurationMs = (hopSize * 1000L) / sampleRate
         val resultClusters = ArrayList<SeparatedSpeakerCluster>(validClusters.size)
 
+        val binHz = sampleRate.toFloat() / frameSize.toFloat()
+        val maxNotchBin = ((2800f / binHz).toInt()).coerceAtMost(stft.numBins - 1)
+        val competingNotchMasks = if (validClusters.size > 1) {
+            Array(validClusters.size) { cIdx ->
+                val ownComb = clusterHarmonicCombs[cIdx]
+                FloatArray(stft.numBins) { k ->
+                    if (k > maxNotchBin) {
+                        1.0f
+                    } else {
+                        val freq = k * binHz
+                        var maxCompeting = 0f
+                        for (otherIdx in validClusters.indices) {
+                            if (otherIdx == cIdx) continue
+                            val otherPitch = validClusters[otherIdx].meanPitch()
+                            if (otherPitch <= 0f) continue
+                            val maxH = minOf(10, ((2800f / otherPitch).toInt()).coerceAtLeast(1))
+                            for (h in 1..maxH) {
+                                val dist = abs(freq - h * otherPitch)
+                                val resp = kotlin.math.exp(-0.5f * (dist / 18f) * (dist / 18f))
+                                if (resp > maxCompeting) maxCompeting = resp
+                            }
+                        }
+                        // Protect target voice's own harmonic bins from being notched
+                        val collisionSafe = (maxCompeting - ownComb[k] * 0.85f).coerceAtLeast(0f)
+                        (1.0f - 0.78f * collisionSafe).coerceIn(0.22f, 1.0f)
+                    }
+                }
+            }
+        } else {
+            emptyArray()
+        }
+
         for (cIdx in validClusters.indices) {
             val cluster = validClusters[cIdx]
             val outFloat = FloatArray(residualFloat.size)
@@ -477,12 +580,11 @@ class MonoMultiSpeakerSeparator(
             val timeOut = FloatArray(frameSize)
             val workImag = FloatArray(frameSize)
             val mask = FloatArray(stft.numBins)
-            val prevMask = FloatArray(stft.numBins) { 0.5f }
-            val comb = clusterHarmonicCombs[cIdx]
+            val prevMask = FloatArray(stft.numBins) { 0.85f }
 
-            var clusterSignalEnergy = 1e-6f
-            var clusterResidualEnergy = 1e-6f
-
+            // Build smoothed ±4-frame (64 ms) raised-cosine ownership envelope to preserve plosives & fricatives
+            val rawTargetGain = FloatArray(numFrames)
+            val secondaryMatchFlags = BooleanArray(numFrames)
             for (t in 0 until numFrames) {
                 val owner = frameOwnership[t]
                 val f = frames[t]
@@ -492,18 +594,48 @@ class MonoMultiSpeakerSeparator(
                     cluster.meanPitch() > 0f &&
                     f.features.secondaryPitchHz > 0f &&
                     abs(f.features.secondaryPitchHz - cluster.meanPitch()) < cluster.meanPitch() * 0.22f
+                secondaryMatchFlags[t] = hasSecondaryMatch
 
-                val temporalGain = when {
-                    isOwner -> 1.0f
-                    hasSecondaryMatch -> 0.85f
-                    owner >= 0 -> 0.16f
-                    else -> 0.12f
+                rawTargetGain[t] = if (validClusters.size == 1) {
+                    if (isOwner) 0.96f else 0.30f
+                } else {
+                    when {
+                        isOwner -> 1.0f
+                        hasSecondaryMatch -> 0.90f
+                        owner >= 0 -> 0.18f
+                        else -> 0.22f
+                    }
                 }
+            }
+            val smoothedGain = FloatArray(numFrames)
+            for (t in 0 until numFrames) {
+                var best = rawTargetGain[t]
+                for (delta in -4..4) {
+                    if (delta == 0) continue
+                    val idx = t + delta
+                    if (idx in 0 until numFrames) {
+                        val w = 0.5f * (1f + kotlin.math.cos(kotlin.math.PI * abs(delta) / 5.0).toFloat())
+                        val ramped = 0.18f + (rawTargetGain[idx] - 0.18f) * w
+                        if (ramped > best) best = ramped
+                    }
+                }
+                smoothedGain[t] = best.coerceIn(0.18f, 1.0f)
+            }
+
+            var clusterSignalEnergy = 1e-6f
+            var clusterResidualEnergy = 1e-6f
+
+            for (t in 0 until numFrames) {
+                val owner = frameOwnership[t]
+                val f = frames[t]
+                val isOwner = owner == cIdx
+                val hasSecondaryMatch = secondaryMatchFlags[t]
+                val temporalGain = smoothedGain[t]
+                val competingActive = validClusters.size > 1 && (owner != cIdx || f.isOverlap)
 
                 if (validClusters.size == 1) {
-                    val soloGain = if (isOwner) 0.95f else 0.25f
                     for (k in 0 until stft.numBins) {
-                        val smoothed = 0.28f * prevMask[k] + 0.72f * soloGain
+                        val smoothed = 0.25f * prevMask[k] + 0.75f * temporalGain
                         mask[k] = smoothed
                         prevMask[k] = smoothed
 
@@ -514,18 +646,20 @@ class MonoMultiSpeakerSeparator(
                         }
                     }
                 } else {
+                    val notchMask = competingNotchMasks[cIdx]
                     for (k in 0 until stft.numBins) {
-                        var sumOtherCombs = 0.08f
-                        for (otherIdx in validClusters.indices) {
-                            if (otherIdx != cIdx) {
-                                sumOtherCombs += clusterHarmonicCombs[otherIdx][k] * 0.7f
+                        val targetBin = if (competingActive) {
+                            val freq = k * binHz
+                            val notched = temporalGain * notchMask[k]
+                            if (freq > 2800f) {
+                                maxOf(notched, 0.78f * temporalGain)
+                            } else {
+                                notched
                             }
+                        } else {
+                            temporalGain
                         }
-                        val effectiveComb = f.features.voicedScore * comb[k] + (1f - f.features.voicedScore) * 0.75f
-                        val targetSpectral = effectiveComb * temporalGain
-                        val irm = (targetSpectral / (targetSpectral + sumOtherCombs + 0.05f))
-                            .coerceIn(0.03f, 1.0f)
-                        val smoothed = 0.28f * prevMask[k] + 0.72f * irm
+                        val smoothed = (0.25f * prevMask[k] + 0.75f * targetBin).coerceIn(0.10f, 1.0f)
                         mask[k] = smoothed
                         prevMask[k] = smoothed
 
@@ -533,6 +667,8 @@ class MonoMultiSpeakerSeparator(
                         if (isOwner || hasSecondaryMatch) {
                             clusterSignalEnergy += binPower * smoothed
                             clusterResidualEnergy += binPower * (1f - smoothed) * 0.5f
+                        } else if (owner >= 0) {
+                            clusterResidualEnergy += binPower * smoothed * 0.25f
                         }
                     }
                 }

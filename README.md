@@ -1,20 +1,20 @@
 # Echelon (`0.x.x` Pre-Release)
 
-**Single-Microphone Overlapping Conversation Isolator, Post-Hoc Song Inverse-Wave Canceller & Hybrid AI Decoder/Translator for Android — Optimized for Google Pixel 11 Pro**
+**Single-Microphone Overlapping Voice Detector & Multi-Voice Speech-to-Text Transcriber for Android — Optimized for Google Pixel 11 Pro**
 
-> **Release Track**: Pre-release builds follow `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> `v0.5.1` -> `v0.5.2` -> **`v0.5.3`** speaker lane tracking, bipartite diarization, sub-harmonic immunity & foreground lock hardening); `1.x.x` is reserved for the final production release.
+> **Release Track**: Pre-release builds follow `0.x.x` (`v0.1.0` -> `v0.2.0` -> `v0.3.0` -> `v0.4.0` -> `v0.5.0` -> `v0.5.1` -> `v0.5.2` -> `v0.5.3` -> **`v0.6.0`** pure overlap detection & high-recall multi-voice transcription); `1.x.x` is reserved for the final production release.
 
-Echelon reduces sensory overload in crowded venues (cafés, bars, restaurants, conferences, transit) by splitting a **single microphone stream** into real-time foreground and interval-batched background pipelines:
+Echelon reduces sensory overload in crowded venues by focusing first on **clean, unmodified speech-to-text recall** and **accurate simultaneous multi-voice overlap detection** from a **single microphone stream**:
 
-1. **Real-Time Foreground Stream (<16 ms DSP hop)**
-   - Isolates the primary speaker (or a user-pinned voiceprint) using STFT adaptive noise-floor tracking, harmonic comb filtering, and Wiener soft masking (`RealtimeForegroundIsolator`).
-   - Streams DSP-isolated foreground PCM over a zero-mic-conflict `ParcelFileDescriptor` pipe to **Pixel 11 Pro AICore Gemini Nano v4** (`com.google.mlkit:genai-speech-recognition`) or **Android `EXTRA_AUDIO_SOURCE` SpeechRecognizer** (`PlatformPcmSpeechTranscriber`).
-   - Time-domain **Voice Peeling** (`VoicePeelCanceller`) subtracts phase-matched foreground speech from the background buffer.
-   - Optional **low-latency live audio monitoring** strictly gated to connected Bluetooth 6.0 LE Audio earbuds, Bluetooth A2DP, or USB-C/wired headphones.
+1. **Pure Overlap Detection & Clean Live Speech-to-Text (`OverlapAndSpeakerAnalyzer` + `MicInputConditioner`)**
+   - Feeds **clean, conditioned PCM** (DC block + warm `6x` baseline gain & fast `~80 ms` speech-onset ramp on Pixel `UNPROCESSED` audio, **zero comb-notching or attenuation**) straight into **Pixel 11 Pro AICore Gemini Nano v4** or **Android `EXTRA_AUDIO_SOURCE` SpeechRecognizer**.
+   - Runs a non-destructive STFT multi-cue analyzer in parallel (`2048`-hop / `~32.7 s` timestamped ring buffer) combining dual harmonic-comb detection, super-/sub-harmonic pitch guards, and a `640 ms` rolling cross-talk tracker to accurately report `1 Voice`, `Overlap • 2 Voices`, or `3 Voices` with pitch readouts.
+   - Eliminates dropped live hops across session recycles and stem recovery via ready-gated `12.8 s` PCM buffering and pending-partial flushing (`PlatformPcmSpeechTranscriber`).
 
-2. **Post-Hoc Song Lookup, Inverse Wave Subtraction & ANC Blind Fallback**
-   - Retains a 24-second raw PCM buffer so background venue music can be identified via **Gemini Audio ID** + free **Apple iTunes Search catalog previews** (`AudioPreviewDecoder`), phase-aligned after the fact (`InverseWaveCanceller`), and cancelled via **two-pass NLMS room-impulse anti-phase subtraction** prior to speaker separation.
-   - Automatically engages **ANC-Style Blind Anti-Phase Cancellation** (`AncFallbackCanceller`, delayed-reference NLMS Adaptive Line Enhancer) whenever song lookup fails or alignment does not lock.
+2. **Unified Speaker Lanes & Intelligibility-Preserving Multi-Voice Recovery**
+   - Attributes finalized live utterances and batch/Gemini utterances into the **exact same `SpeakerRegistry` lanes**, complete with replayable clean `.wav` clips.
+   - Uses competing-harmonic notching (`<2800 Hz`, consonants preserved above `2800 Hz`) and `±4`-frame raised-cosine envelopes in `MonoMultiSpeakerSeparator` so overlapping stems stay intelligible for ASR.
+   - Optional audio enhancements (**Post-Hoc Song Lookup & Inverse Wave**, **ANC Blind Fallback**, **Time-Domain Voice Peel**, and **Auto-Translation**) remain available in Settings but default **OFF** for maximum transcription recall.
 
 3. **Interval-Batched Background Conversations, Dual Confidence Ratings & Live Translation**
    - Separates overlapping speakers (`MonoMultiSpeakerSeparator`) with cross-batch `SpeakerRegistry` tracking and playable isolated WAV stems.

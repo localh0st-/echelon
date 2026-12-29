@@ -160,9 +160,10 @@ class GeminiOverlapDecoder(
         clusters: List<SeparatedSpeakerCluster>,
         nanoDraftHints: Map<String, String>,
         recentForegroundText: String,
-        enableTranslation: Boolean = true,
+        enableTranslation: Boolean = false,
         targetLanguageCode: String = "en",
-        enableSongLookup: Boolean = true
+        enableSongLookup: Boolean = false,
+        overallOverlapRatio: Float = 0f
     ): GeminiDecodeResult = withContext(Dispatchers.IO) {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isBlank()) {
@@ -178,13 +179,15 @@ class GeminiOverlapDecoder(
             recentForegroundText = recentForegroundText,
             enableTranslation = enableTranslation,
             targetLanguageCode = targetLanguageCode,
-            enableSongLookup = enableSongLookup
+            enableSongLookup = enableSongLookup,
+            overallOverlapRatio = overallOverlapRatio
         )
         val requestJson = buildGenerateContentPayload(
             audioBase64 = audioBase64,
             textPrompt = contextPrompt,
             enableTranslation = enableTranslation,
-            targetLanguageCode = targetLanguageCode
+            targetLanguageCode = targetLanguageCode,
+            enableSongLookup = enableSongLookup
         )
         val mediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -312,9 +315,11 @@ class GeminiOverlapDecoder(
         recentForegroundText: String,
         enableTranslation: Boolean,
         targetLanguageCode: String,
-        enableSongLookup: Boolean
+        enableSongLookup: Boolean,
+        overallOverlapRatio: Float
     ): String {
         val payload = buildJsonObject {
+            put("overallOverlapRatio", overallOverlapRatio)
             put("recentForegroundContext", recentForegroundText.takeLast(240))
             put("translationEnabled", enableTranslation)
             put("targetLanguageCode", targetLanguageCode)
@@ -348,21 +353,27 @@ class GeminiOverlapDecoder(
                 }
             })
         }
-        return "Analyze this single-microphone crowded-room WAV clip (including overlapping speakers and any background venue music), " +
-            "separate every distinct conversation thread, identify any background song if audible, and translate non-$targetLanguageCode speech:\n$payload"
+        return "Analyze this clean single-microphone WAV clip with simultaneous or alternating overlapping speakers. " +
+            "Transcribe EVERY audible voice accurately verbatim — do not drop quieter overlapping speech or merge speakers:\n$payload"
     }
 
     private fun buildGenerateContentPayload(
         audioBase64: String,
         textPrompt: String,
         enableTranslation: Boolean,
-        targetLanguageCode: String
+        targetLanguageCode: String,
+        enableSongLookup: Boolean
     ): String {
         val targetLangName = PixelTranslationEngine.languageDisplayName(targetLanguageCode)
         val translationRule = if (enableTranslation) {
             "6. Set `detectedLanguage` to the ISO 639-1 code (e.g. `en`, `es`, `fr`, `ja`, `zh`). Whenever `detectedLanguage` differs from `$targetLanguageCode` ($targetLangName), populate `translatedText` with a natural $targetLangName translation; otherwise leave `translatedText` empty."
         } else {
             "6. Set `detectedLanguage` to the ISO 639-1 code and leave `translatedText` empty."
+        }
+        val songRule = if (enableSongLookup) {
+            "7. If a recognizable background song/music track is audible, populate `backgroundSong` (`songDetected=true`, `title`, `artist`, `confidence`, `estimatedPositionSec`); otherwise set `songDetected=false`."
+        } else {
+            "7. Skip song identification and always set `backgroundSong.songDetected=false`."
         }
 
         val root = buildJsonObject {
@@ -372,19 +383,20 @@ class GeminiOverlapDecoder(
                         put(
                             "text",
                             """
-                            You are an expert computational auditory scene analyzer, multi-speaker overlap decoder, multilingual translator, and venue music recognizer.
-                            The input is a single-microphone audio clip recorded in a crowded environment with simultaneous conversations.
-                            Tasks:
-                            1. Separate all audible simultaneous speakers and group them by conversation thread (`FOREGROUND` for the most dominant/prominent speaker, `BACKGROUND` for every distinct surrounding conversation).
+                            You are an expert multi-speaker overlapping speech-to-text transcriber and acoustic scene analyzer.
+                            The input is a clean, unmodified single-microphone audio clip that may contain multiple simultaneous overlapping voices.
+                            Primary goal: MAXIMUM VERBATIM TRANSCRIPTION RECALL across ALL simultaneous speakers.
+                            Rules:
+                            1. Listen carefully underneath louder voices during overlapping segments (especially where `overallOverlapRatio` or `onDeviceDspClusters` indicate simultaneous speech). Transcribe EVERY distinct intelligible speaker into their own separate utterance object (`FOREGROUND` for the dominant speaker, `BACKGROUND` for every other simultaneous or alternating speaker). NEVER skip quieter overlapping voices or merge two people's words into one transcript.
                             2. Reuse existing `speakerId` values from `trackedSpeakers` whenever pitch, timbre, and topic match; otherwise create `SPK_1`, `SPK_2`, etc.
-                            3. Provide a concise, non-spatial `speakerDescriptor` based ONLY on vocal register and topic (e.g., "Alto Voice • Travel Plans" or "Tenor Voice • Coffee Order"). NEVER guess physical locations or directions like "Booth Left", "By the Door", or distances in meters because this is a single-microphone mono recording.
-                            4. Transcribe each speaker's utterances in their spoken language. Do NOT repeat words already present at the end of `previousTailTranscript` across the overlap boundary.
+                            3. Provide a concise, non-spatial `speakerDescriptor` based ONLY on vocal register and topic (e.g., "Alto Voice • Travel Plans" or "Baritone Voice • Coffee Order"). NEVER guess physical locations or directions like "Booth Left", "By the Door", or distances in meters because this is a single-microphone mono recording.
+                            4. Transcribe each speaker's exact words verbatim in their spoken language, including short interjections or overlapping phrases. Do NOT repeat words already present at the end of `previousTailTranscript` across the overlap boundary.
                             5. Score TWO distinct confidences honestly (0.0-1.0):
-                               - `conversationConfidence`: How confident you are that this is a real, coherent, properly isolated conversation thread (not merged speakers or random crowd babble).
+                               - `conversationConfidence`: How confident you are that this is a real, coherent, properly isolated speaker turn (not merged speakers or noise).
                                - `overallConfidence`: Word-level transcription accuracy for what was said.
-                               Break each utterance into word/phrase `spans` where `isAiDecoded = true` marks words you contextually inferred or reconstructed through heavy overlap rather than heard cleanly.
+                               Break each utterance into word/phrase `spans` where `isAiDecoded = true` marks words you contextually inferred through heavy overlap rather than heard cleanly.
                             $translationRule
-                            7. If a recognizable background song/music track is audible, populate `backgroundSong` (`songDetected=true`, `title`, `artist`, `confidence`, `estimatedPositionSec`); otherwise set `songDetected=false`.
+                            $songRule
                             """.trimIndent()
                         )
                     })

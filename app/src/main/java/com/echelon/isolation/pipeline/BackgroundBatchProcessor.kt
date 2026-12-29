@@ -11,7 +11,9 @@ import com.echelon.isolation.audio.CrowdedRoomSimulator
 import com.echelon.isolation.device.Pixel11ProOptimizer
 import com.echelon.isolation.dsp.AudioGainNormalizer
 import com.echelon.isolation.dsp.MonoMultiSpeakerSeparator
+import com.echelon.isolation.dsp.PitchAndVoiceprintExtractor
 import com.echelon.isolation.dsp.SeparatedSpeakerCluster
+import com.echelon.isolation.dsp.UtteranceWindowAnalysis
 import com.echelon.isolation.dsp.WavEncoder
 import com.echelon.isolation.model.AppSettings
 import com.echelon.isolation.model.ConversationThread
@@ -33,8 +35,17 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
+
+data class LiveAttributionResult(
+    val speakerId: String,
+    val speakerLabel: String,
+    val topicHint: String,
+    val colorIndex: Int,
+    val utterance: DecodedUtterance
+)
 
 class BackgroundBatchProcessor(
     private val context: Context,
@@ -51,13 +62,24 @@ class BackgroundBatchProcessor(
     private val onQuotaAlert: (String) -> Unit = {},
     private val sampleRate: Int = 16000
 ) {
-    // 24-second circular buffer enabling after-the-fact (post-hoc) song alignment & inverse-wave re-cleaning
+    private data class RecentLiveCapture(
+        val timestampMs: Long,
+        val speakerId: String,
+        val pitchHz: Float,
+        val voiceprint: FloatArray,
+        val text: String
+    )
+
+    // 24-second circular buffer enabling clean clip replay, batch overlap recovery & optional post-hoc song alignment
     private val ringCapacity = sampleRate * 24
     private val rawRing = ShortArray(ringCapacity)
     private val bgRing = ShortArray(ringCapacity)
     private var writePos = 0
     private var totalWritten = 0L
     private val ringLock = Any()
+
+    private val recentLiveCaptures = mutableListOf<RecentLiveCapture>()
+    private val liveCapturesLock = Any()
 
     @Volatile
     private var lastRawBatchSnapshot: ShortArray? = null
@@ -79,7 +101,7 @@ class BackgroundBatchProcessor(
     private val _effectiveIntervalSec = MutableStateFlow(6)
     val effectiveIntervalSec: StateFlow<Int> = _effectiveIntervalSec.asStateFlow()
 
-    private val _ambientSummary = MutableStateFlow("Ready to isolate, cancel music & transcribe")
+    private val _ambientSummary = MutableStateFlow("Ready — pure overlap detection & multi-voice transcription")
     val ambientSummary: StateFlow<String> = _ambientSummary.asStateFlow()
 
     private val _activeBatchEngineLabel = MutableStateFlow("Standby")
@@ -113,6 +135,129 @@ class BackgroundBatchProcessor(
         }
     }
 
+    /**
+     * Attributes a finalized uninterrupted live ASR utterance directly into SpeakerRegistry,
+     * saves a replayable clean WAV clip from rawRing, and logs it so periodic overlap recovery
+     * skips already-captured solo voices without dropping audio.
+     */
+    fun recordLiveRecognizedUtterance(
+        text: String,
+        spans: List<DecodedSpan>,
+        confidence: Float,
+        windowAnalysis: UtteranceWindowAnalysis,
+        turnStartMs: Long,
+        turnEndMs: Long,
+        decoderSource: DecoderSource,
+        isVoiceLocked: Boolean
+    ): LiveAttributionResult {
+        val pinnedId = if (isVoiceLocked) speakerRegistry.getPinnedSpeakerId() else null
+        val pinnedPitch = pinnedId?.let { id ->
+            speakerRegistry.getSnapshots().firstOrNull { it.speakerId == id }?.meanPitchHz ?: 0f
+        } ?: 0f
+        val pinnedMatches = pinnedId != null && (
+            windowAnalysis.dominantPitchHz <= 0f ||
+                pinnedPitch <= 0f ||
+                PitchAndVoiceprintExtractor.semitoneDistance(windowAnalysis.dominantPitchHz, pinnedPitch) <= 6.0f
+            )
+
+        val speakerId = if (pinnedMatches && pinnedId != null) {
+            pinnedId
+        } else {
+            speakerRegistry.matchOrCreateByVoiceprint(
+                voiceprint = windowAnalysis.dominantVoiceprint,
+                pitchHz = windowAnalysis.dominantPitchHz
+            )
+        }
+
+        // Save replayable clean PCM clip covering the utterance window (1.0s .. 6.0s)
+        val clipDurationMs = ((turnEndMs - turnStartMs) + 250L).coerceIn(1000L, 6000L)
+        val requestedSamples = ((clipDurationMs * sampleRate) / 1000L).toInt()
+        val (clipRaw, _) = snapshotWindow(requestedSamples)
+        val wavPath = if (clipRaw.size >= sampleRate / 4) {
+            runCatching {
+                val file = File(stemsDir, "stem_${turnEndMs}_LIVE.wav")
+                WavEncoder.writeToFile(file, clipRaw, sampleRate = sampleRate, channels = 1)
+                pruneOldStems()
+                file.absolutePath
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        val finalSpans = if (spans.isNotEmpty()) {
+            spans
+        } else {
+            listOf(DecodedSpan(text, confidence, isAiDecoded = false))
+        }
+        val detectedLang = PixelTranslationEngine.detectLanguageHeuristic(text)
+        val regLabel = vocalRegisterLabel(windowAnalysis.dominantPitchHz)
+        val signalLabel = when {
+            windowAnalysis.snrDb >= 10f -> "Dominant (+${windowAnalysis.snrDb.toInt()} dB)"
+            windowAnalysis.snrDb >= 3f -> "Mid-level (+${windowAnalysis.snrDb.toInt()} dB)"
+            else -> "Faint (${windowAnalysis.snrDb.toInt()} dB)"
+        }
+        val topicHint = if (windowAnalysis.peakSimultaneousVoices >= 2 || windowAnalysis.overlapSeverity != OverlapSeverity.NONE) {
+            "Live ASR • ${windowAnalysis.peakSimultaneousVoices} voices overlapping"
+        } else {
+            "Live clean ASR"
+        }
+
+        val utterance = DecodedUtterance(
+            id = UUID.randomUUID().toString(),
+            speakerId = speakerId,
+            role = StreamRole.FOREGROUND,
+            timestampMs = turnEndMs,
+            durationMs = (turnEndMs - turnStartMs).coerceAtLeast(500L),
+            text = text,
+            spans = finalSpans,
+            overallConfidence = confidence,
+            conversationConfidence = windowAnalysis.conversationConfidence,
+            acousticClarity = windowAnalysis.acousticClarity,
+            overlapSeverity = windowAnalysis.overlapSeverity,
+            snrDb = windowAnalysis.snrDb,
+            isolatedWavPath = wavPath,
+            decoderSource = decoderSource,
+            detectedLanguage = detectedLang,
+            simultaneousVoices = windowAnalysis.peakSimultaneousVoices
+        )
+
+        speakerRegistry.recordUtterance(
+            speakerId = speakerId,
+            displayLabel = regLabel,
+            topicHint = topicHint,
+            signalLevelLabel = signalLabel,
+            pitchHz = windowAnalysis.dominantPitchHz,
+            voiceprint = windowAnalysis.dominantVoiceprint,
+            utterance = utterance
+        )
+
+        synchronized(liveCapturesLock) {
+            recentLiveCaptures.add(
+                RecentLiveCapture(
+                    timestampMs = turnEndMs,
+                    speakerId = speakerId,
+                    pitchHz = windowAnalysis.dominantPitchHz,
+                    voiceprint = windowAnalysis.dominantVoiceprint.copyOf(),
+                    text = text
+                )
+            )
+            val cutoff = turnEndMs - LIVE_CAPTURE_RETENTION_MS
+            recentLiveCaptures.removeAll { it.timestampMs < cutoff }
+        }
+
+        val threadsNow = speakerRegistry.getThreads()
+        _threads.value = threadsNow
+        val updatedThread = threadsNow.firstOrNull { it.speakerId == speakerId }
+
+        return LiveAttributionResult(
+            speakerId = speakerId,
+            speakerLabel = updatedThread?.displayLabel ?: regLabel,
+            topicHint = updatedThread?.topicHint ?: topicHint,
+            colorIndex = updatedThread?.colorIndex ?: 0,
+            utterance = utterance
+        )
+    }
+
     fun start(
         scope: CoroutineScope,
         settingsProvider: () -> AppSettings,
@@ -125,6 +270,9 @@ class BackgroundBatchProcessor(
         synchronized(ringLock) {
             writePos = 0
             totalWritten = 0L
+        }
+        synchronized(liveCapturesLock) {
+            recentLiveCaptures.clear()
         }
         lastRawBatchSnapshot = null
         lastBgBatchSnapshot = null
@@ -169,6 +317,7 @@ class BackgroundBatchProcessor(
                             isSimulation = isSimulationProvider(),
                             recentForeground = recentForegroundProvider(),
                             isPostHocReClean = false,
+                            isImportedOrPostHoc = false,
                             onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
                             onCloudForegroundDecoded = onCloudForegroundDecoded
                         )
@@ -178,11 +327,6 @@ class BackgroundBatchProcessor(
         }
     }
 
-    /**
-     * Triggers an immediate on-demand song lookup on the buffered audio and retroactively
-     * applies post-hoc inverse-wave cancellation (or ANC fallback on failed match) to the
-     * buffered batch so speech underneath music is re-cleaned and re-transcribed.
-     */
     suspend fun triggerPostHocSongLookupAndReClean(
         scope: CoroutineScope,
         settings: AppSettings,
@@ -240,6 +384,7 @@ class BackgroundBatchProcessor(
             isSimulation = isSimulation,
             recentForeground = recentForeground,
             isPostHocReClean = true,
+            isImportedOrPostHoc = true,
             onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
             onCloudForegroundDecoded = onCloudForegroundDecoded
         )
@@ -265,7 +410,6 @@ class BackgroundBatchProcessor(
         onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
         onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
-        // Optional post-hoc song lookup on first 6s of imported recording before chunking
         val importGate = apiUsageTracker.checkQuotaGate(settings)
         if (settings.enableSongLookupAndCancel && importGate.allowed && fullPcm.size >= sampleRate * 2) {
             _inverseState.update { it.copy(isLookingUpSong = true, statusDetail = "Scanning imported audio for background music…") }
@@ -285,7 +429,7 @@ class BackgroundBatchProcessor(
             val slice = fullPcm.copyOfRange(offset, end)
             if (slice.size >= sampleRate / 2) {
                 chunkIdx++
-                _ambientSummary.value = "Post-hoc cleaning & transcribing chunk $chunkIdx…"
+                _ambientSummary.value = "Detecting overlaps & transcribing chunk $chunkIdx…"
                 processSnapshot(
                     scope = scope,
                     rawPcm = slice,
@@ -294,6 +438,7 @@ class BackgroundBatchProcessor(
                     isSimulation = false,
                     recentForeground = "",
                     isPostHocReClean = false,
+                    isImportedOrPostHoc = true,
                     onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
                     onCloudForegroundDecoded = onCloudForegroundDecoded
                 )
@@ -301,7 +446,7 @@ class BackgroundBatchProcessor(
             if (end >= fullPcm.size) break
             offset += step
         }
-        _ambientSummary.value = "Finished transcribing imported audio (${_threads.value.size} speaker lane(s))"
+        _ambientSummary.value = "Finished transcribing imported audio (${_threads.value.size} voice lane(s))"
     }
 
     fun snapshotWindow(requestedSamples: Int): Pair<ShortArray, ShortArray> {
@@ -330,10 +475,10 @@ class BackgroundBatchProcessor(
         isSimulation: Boolean,
         recentForeground: String,
         isPostHocReClean: Boolean,
+        isImportedOrPostHoc: Boolean,
         onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
         onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
-        // Auto-register simulated venue song reference (or clear it to test ANC fallback)
         if (isSimulation && settings.enableSongLookupAndCancel) {
             if (settings.simulateVenueMusic && !settings.simulateUnmatchedSong) {
                 if (songEngine.getActiveReferencePcm() == null) {
@@ -347,7 +492,7 @@ class BackgroundBatchProcessor(
             }
         }
 
-        // Step 1: After-the-fact (Post-Hoc) Inverse-Wave Song Subtraction OR ANC-Style Blind Fallback
+        // Step 1: Optional song inverse-wave / ANC fallback (OFF by default for pure overlap accuracy)
         val cancellationOutcome = if (settings.enableSongLookupAndCancel || settings.enableAncFallback) {
             songEngine.applyPostHocCancellation(
                 rawBatchPcm = rawPcm,
@@ -403,11 +548,32 @@ class BackgroundBatchProcessor(
             }
         }
 
-        // Step 2: Single-Channel Multi-Speaker Separation on the music-cancelled audio
+        // Step 2: Non-destructive multi-speaker overlap clustering (NO foreground bleed dropping!)
         val separation = separator.separateBatch(cleanedRawPcm, cleanedBgPcm)
         val batchTimestamp = System.currentTimeMillis()
+        val windowDurationMs = (rawPcm.size * 1000L) / sampleRate
+        val liveCapturesInWindow = getLiveCapturesSince(batchTimestamp - windowDurationMs)
+        val hasMultiVoiceOverlap = separation.clusters.size >= 2 || separation.overallOverlapRatio >= 0.14f
+
         val stemFiles = mutableMapOf<String, File>()
         val normalizedStems = mutableMapOf<String, ShortArray>()
+
+        val quotaDecision = if (!isSimulation) apiUsageTracker.checkQuotaGate(settings) else null
+        val shouldCallCloudGemini = !isSimulation && (quotaDecision?.allowed == true)
+
+        // Smart On-Device Overlap Recovery: never interrupt uninterrupted Live ASR on a clean solo speaker
+        if (!isSimulation && !shouldCallCloudGemini && !isImportedOrPostHoc &&
+            !hasMultiVoiceOverlap && liveCapturesInWindow.isNotEmpty()
+        ) {
+            _activeBatchEngineLabel.value = if (settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value) {
+                "Gemini Nano v4 Live"
+            } else {
+                "Clean Live ASR"
+            }
+            _ambientSummary.value = "1 active voice • Clear live transcription (no overlap)"
+            _threads.value = speakerRegistry.getThreads()
+            return
+        }
 
         for (cluster in separation.clusters) {
             val normalized = AudioGainNormalizer.normalizeSpeechStem(cluster.stemPcm)
@@ -418,8 +584,6 @@ class BackgroundBatchProcessor(
         }
         pruneOldStems()
 
-        val quotaDecision = if (!isSimulation) apiUsageTracker.checkQuotaGate(settings) else null
-        val shouldCallCloudGemini = !isSimulation && (quotaDecision?.allowed == true)
         if (shouldCallCloudGemini) {
             val nanoDrafts = mutableMapOf<String, String>()
             if (settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value) {
@@ -433,6 +597,7 @@ class BackgroundBatchProcessor(
                 }
             }
 
+            // Send clean, unmodified gain-normalized WAV window for maximum overlap decode fidelity
             val normalizedMix = AudioGainNormalizer.normalizeSpeechStem(cleanedRawPcm, targetPeak = 24000f, maxGain = 6.0f)
             val batchWavBytes = WavEncoder.encodeToBytes(normalizedMix, sampleRate = sampleRate, channels = 1)
             val snapshots = speakerRegistry.getSnapshots()
@@ -447,16 +612,18 @@ class BackgroundBatchProcessor(
                     recentForegroundText = recentForeground,
                     enableTranslation = settings.enableTranslation,
                     targetLanguageCode = settings.targetLanguageCode,
-                    enableSongLookup = settings.enableSongLookupAndCancel
+                    enableSongLookup = settings.enableSongLookupAndCancel,
+                    overallOverlapRatio = separation.overallOverlapRatio
                 )
             ) {
                 is GeminiDecodeResult.Success -> {
                     _activeBatchEngineLabel.value = "Gemini Cloud (${result.modelUsed})"
                     if (result.response.ambientSummary.isNotBlank()) {
                         _ambientSummary.value = result.response.ambientSummary
+                    } else if (hasMultiVoiceOverlap) {
+                        _ambientSummary.value = "Overlap detected: ${separation.clusters.size} voices (${(separation.overallOverlapRatio * 100).toInt()}% overlap)"
                     }
 
-                    // If Gemini identified a new background song, fetch its catalog preview & retroactively re-clean!
                     val bgSong = result.response.backgroundSong
                     if (settings.enableSongLookupAndCancel &&
                         bgSong != null &&
@@ -504,6 +671,7 @@ class BackgroundBatchProcessor(
                         batchTimestamp = batchTimestamp,
                         rawBatchPcm = normalizedMix,
                         cleanedDb = cleanedDb,
+                        overallOverlapRatio = separation.overallOverlapRatio,
                         settings = settings,
                         onBackgroundUtteranceAdded = onBackgroundUtteranceAdded,
                         onCloudForegroundDecoded = onCloudForegroundDecoded
@@ -520,30 +688,70 @@ class BackgroundBatchProcessor(
             }
         }
 
-        // On-device ASR (Tensor G6 Gemini Nano v4 -> Android SpeechRecognizer EXTRA_AUDIO_SOURCE Pipe)
+        // Select clusters to decode on-device without wasting SpeechRecognizer time on already-captured solo speech
+        val useNanoBatch = settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value
+        val clustersToDecode = when {
+            isSimulation || isImportedOrPostHoc -> null
+            useNanoBatch -> {
+                if (separation.clusters.size == 1 && liveCapturesInWindow.isNotEmpty()) {
+                    emptyList()
+                } else {
+                    separation.clusters.take(3)
+                }
+            }
+            liveCapturesInWindow.isNotEmpty() -> {
+                val unmatched = separation.clusters.filterNot { cluster ->
+                    liveCapturesInWindow.any { cap ->
+                        cluster.meanPitchHz > 0f &&
+                            cap.pitchHz > 0f &&
+                            PitchAndVoiceprintExtractor.semitoneDistance(cluster.meanPitchHz, cap.pitchHz) <= 4.5f &&
+                            PitchAndVoiceprintExtractor.cepstralTimbreSimilarity(cluster.voiceprint, cap.voiceprint) >= 0.68f
+                    }
+                }
+                when {
+                    unmatched.isNotEmpty() -> unmatched.take(1)
+                    separation.clusters.size >= 2 -> listOf(separation.clusters[1])
+                    else -> emptyList()
+                }
+            }
+            else -> {
+                val cap = if (separation.clusters.size >= 3) 2 else 1
+                separation.clusters.take(cap)
+            }
+        }
+
         val offlineApiKey = if (!isSimulation && apiUsageTracker.checkQuotaGate(settings).allowed) {
             settings.geminiApiKey
         } else {
             ""
         }
-        val offlineDecoded = offlineDecoder.decodeOfflineBatch(
-            separation = separation,
-            normalizedStemsByCluster = normalizedStems,
-            stemFilesByCluster = stemFiles,
-            isSimulationMode = isSimulation,
-            useGeminiNano = settings.useGeminiNanoOnDevice,
-            enableTranslation = settings.enableTranslation,
-            targetLanguageCode = settings.targetLanguageCode,
-            apiKey = offlineApiKey,
-            preferredModel = settings.geminiModel
-        )
+        val offlineDecoded = if (clustersToDecode != null && clustersToDecode.isEmpty()) {
+            emptyList()
+        } else {
+            offlineDecoder.decodeOfflineBatch(
+                separation = separation,
+                normalizedStemsByCluster = normalizedStems,
+                stemFilesByCluster = stemFiles,
+                isSimulationMode = isSimulation,
+                useGeminiNano = settings.useGeminiNanoOnDevice,
+                enableTranslation = settings.enableTranslation,
+                targetLanguageCode = settings.targetLanguageCode,
+                apiKey = offlineApiKey,
+                preferredModel = settings.geminiModel,
+                clustersToDecode = clustersToDecode
+            )
+        }
 
         _activeBatchEngineLabel.value = when {
-            isSimulation -> "Venue Simulator + Inverse Wave"
+            isSimulation -> "Venue Crowd Simulator"
             quotaDecision != null && !quotaDecision.allowed && settings.isCloudApiActive ->
                 "On-Device (${quotaDecision.state.label})"
-            settings.useGeminiNanoOnDevice && nanoSpeechEngine.isAvailable.value -> "Gemini Nano v4 Stem ASR"
-            else -> "Pixel Pipe Stem ASR"
+            useNanoBatch -> "Gemini Nano v4 Overlap ASR"
+            else -> "Pixel Clean Overlap ASR"
+        }
+
+        val filteredOffline = offlineDecoded.filter { item ->
+            isSimulation || !isDuplicateOfRecentLiveCapture(item.transcript, batchTimestamp)
         }
 
         if (isSimulation) {
@@ -552,25 +760,30 @@ class BackgroundBatchProcessor(
                 InverseWaveMode.ANC_BLIND_FALLBACK -> "ANC -${String.format("%.1f", cleanedDb)} dB"
                 else -> "Overlap ${(separation.overallOverlapRatio * 100).toInt()}%"
             }
-            _ambientSummary.value = "Simulated café: ${offlineDecoded.size} lanes • $musicNote"
-        } else if (offlineDecoded.isNotEmpty()) {
-            _ambientSummary.value = "${offlineDecoded.size} background voice(s) transcribed • Noise floor ${
-                separation.ambientNoiseFloorDb.toInt()
-            } dBFS"
+            _ambientSummary.value = "Simulated crowd: ${offlineDecoded.size} voices • $musicNote"
+        } else if (hasMultiVoiceOverlap) {
+            val pct = (separation.overallOverlapRatio * 100).toInt()
+            val extra = if (filteredOffline.isNotEmpty()) " • ${filteredOffline.size} recovered" else ""
+            _ambientSummary.value = "Overlap detected: ${separation.clusters.size} voices ($pct% overlap)$extra"
+        } else if (filteredOffline.isNotEmpty()) {
+            _ambientSummary.value = "${filteredOffline.size} voice(s) transcribed • Noise floor ${separation.ambientNoiseFloorDb.toInt()} dBFS"
+        } else if (liveCapturesInWindow.isNotEmpty()) {
+            _ambientSummary.value = "1 active voice • Clear live transcription"
         } else if (separation.clusters.isNotEmpty()) {
-            _ambientSummary.value = "Waiting for clear background speech (${separation.clusters.size} low-SNR sound cluster)"
+            _ambientSummary.value = "Speech detected (${separation.clusters.size} cluster) • waiting for clear words"
+        } else {
+            _ambientSummary.value = "Listening for overlapping voices…"
         }
 
-        val filteredOffline = offlineDecoded.filter { item ->
-            isSimulation || !isDuplicateOfRecentForeground(item.transcript, recentForeground)
-        }
         val assignedSpeakerIds = speakerRegistry.assignBatchSpeakers(
             filteredOffline.map { item ->
                 BatchSpeakerCandidate(
                     voiceprint = item.voiceprint,
                     pitchHz = item.meanPitchHz,
                     preferredId = if (isSimulation) item.speakerKey else null,
-                    qualityWeight = item.acousticClarity
+                    qualityWeight = item.acousticClarity,
+                    startOffsetMs = item.startOffsetMs,
+                    endOffsetMs = item.endOffsetMs
                 )
             }
         )
@@ -611,7 +824,8 @@ class BackgroundBatchProcessor(
                 decoderSource = item.decoderSource,
                 detectedLanguage = item.detectedLanguage,
                 translatedText = item.translatedText,
-                inverseWaveCleanedDb = cleanedDb
+                inverseWaveCleanedDb = cleanedDb,
+                simultaneousVoices = item.simultaneousVoices
             )
 
             speakerRegistry.recordUtterance(
@@ -643,12 +857,13 @@ class BackgroundBatchProcessor(
         batchTimestamp: Long,
         rawBatchPcm: ShortArray,
         cleanedDb: Float,
+        overallOverlapRatio: Float,
         settings: AppSettings,
         onBackgroundUtteranceAdded: (threadLabel: String, topicHint: String, colorIndex: Int, utterance: DecodedUtterance) -> Unit,
         onCloudForegroundDecoded: (DecodedUtterance) -> Unit
     ) {
+        if (utterances.isEmpty()) return
         var savedMixFile: File? = null
-        val bgDtos = mutableListOf<com.echelon.isolation.ai.GeminiUtteranceDto>()
 
         suspend fun ensureMixWavPath(): String? {
             if (savedMixFile == null) {
@@ -684,82 +899,50 @@ class BackgroundBatchProcessor(
             }
         }
 
-        for (dto in utterances) {
-            val cleanTranscript = dto.transcript.trim()
-            if (cleanTranscript.isEmpty()) continue
-
-            val isForeground = dto.role.equals("FOREGROUND", ignoreCase = true)
-            if (isForeground) {
-                val detectedLang = dto.detectedLanguage.trim().lowercase().takeIf { it.isNotBlank() }
-                    ?: PixelTranslationEngine.detectLanguageHeuristic(cleanTranscript)
-                val translated = resolveTranslation(cleanTranscript, dto, detectedLang)
-                val clarity = dto.acousticClarity.coerceIn(0.1f, 0.99f)
-                val calibratedWordConf = GeminiOverlapDecoder.calibrateConfidence(dto.overallConfidence, clarity)
-                val calibratedConvConf = GeminiOverlapDecoder.calibrateConfidence(
-                    dto.conversationConfidence.coerceIn(0.1f, 0.99f),
-                    clarity
-                )
-                val severity = GeminiOverlapDecoder.parseOverlapSeverity(dto.overlapSeverity, OverlapSeverity.LOW)
-                val fgSpans = if (dto.spans.isNotEmpty()) {
-                    dto.spans.map { it.copy(confidence = it.confidence.coerceIn(0.05f, 0.99f)) }
-                } else {
-                    listOf(DecodedSpan(cleanTranscript, calibratedWordConf, isAiDecoded = false))
-                }
-                val fgUtterance = DecodedUtterance(
-                    id = UUID.randomUUID().toString(),
-                    speakerId = "SPK_FG",
-                    role = StreamRole.FOREGROUND,
-                    timestampMs = batchTimestamp,
-                    durationMs = (dto.endOffsetMs - dto.startOffsetMs).coerceAtLeast(600L),
-                    text = cleanTranscript,
-                    spans = fgSpans,
-                    overallConfidence = calibratedWordConf,
-                    conversationConfidence = calibratedConvConf,
-                    acousticClarity = clarity,
-                    overlapSeverity = severity,
-                    snrDb = 8.5f,
-                    isolatedWavPath = ensureMixWavPath(),
-                    decoderSource = DecoderSource.GEMINI_CLOUD_AI,
-                    detectedLanguage = detectedLang,
-                    translatedText = translated,
-                    inverseWaveCleanedDb = cleanedDb
-                )
-                onCloudForegroundDecoded(fgUtterance)
-            } else {
-                bgDtos.add(dto)
-            }
-        }
-
-        if (bgDtos.isEmpty()) return
+        val validDtos = utterances.filter { it.transcript.isNotBlank() }
+        if (validDtos.isEmpty()) return
 
         val snapshots = speakerRegistry.getSnapshots()
-        val clusterByRawSpeakerId = matchClustersToGeminiUtterances(bgDtos, clusters, snapshots)
-        val distinctSpeakerKeys = bgDtos.map { it.speakerId }.distinct()
+        val clusterByRawSpeakerId = matchClustersToGeminiUtterances(validDtos, clusters, snapshots)
+        val distinctSpeakerKeys = validDtos.map { it.speakerId }.distinct()
+        val batchVoiceCount = maxOf(
+            distinctSpeakerKeys.size,
+            if (overallOverlapRatio >= 0.14f) 2 else 1
+        ).coerceIn(1, 3)
+
         val batchCandidates = distinctSpeakerKeys.map { rawId ->
-            val firstDto = bgDtos.first { it.speakerId == rawId }
+            val speakerDtos = validDtos.filter { it.speakerId == rawId }
+            val firstDto = speakerDtos.first()
             val matched = clusterByRawSpeakerId[rawId]
             val estimatedPitch = matched?.meanPitchHz?.takeIf { it > 0f }
                 ?: snapshots.firstOrNull { it.speakerId == rawId }?.meanPitchHz?.takeIf { it > 0f }
                 ?: estimateDescriptorPitchHz(firstDto.speakerDescriptor)
+            val startMs = matched?.startOffsetMs ?: speakerDtos.minOf { it.startOffsetMs }
+            val endMs = matched?.endOffsetMs ?: speakerDtos.maxOf { it.endOffsetMs }.coerceAtLeast(startMs + 500L)
             BatchSpeakerCandidate(
                 voiceprint = matched?.voiceprint ?: FloatArray(0),
                 pitchHz = estimatedPitch,
                 preferredId = rawId,
-                qualityWeight = matched?.acousticClarity ?: 0.7f
+                qualityWeight = matched?.acousticClarity ?: 0.7f,
+                startOffsetMs = startMs,
+                endOffsetMs = endMs
             )
         }
         val mappedSpeakerIds = speakerRegistry.assignBatchSpeakers(batchCandidates)
         val rawToRegistryId = distinctSpeakerKeys.zip(mappedSpeakerIds).toMap()
 
-        for (dto in bgDtos) {
+        // Route ALL Gemini speakers (FOREGROUND & BACKGROUND) through SpeakerRegistry for unified lane tracking
+        for (dto in validDtos) {
             val cleanTranscript = dto.transcript.trim()
             if (cleanTranscript.isEmpty()) continue
+            if (isDuplicateOfRecentLiveCapture(cleanTranscript, batchTimestamp)) continue
 
             val speakerId = rawToRegistryId[dto.speakerId] ?: continue
             val tail = speakerRegistry.getTailTranscript(speakerId)
             val dedupText = GeminiOverlapDecoder.deduplicateOverlapPrefix(tail, cleanTranscript)
             if (dedupText.isBlank()) continue
 
+            val isForegroundRole = dto.role.equals("FOREGROUND", ignoreCase = true)
             val detectedLang = dto.detectedLanguage.trim().lowercase().takeIf { it.isNotBlank() }
                 ?: PixelTranslationEngine.detectLanguageHeuristic(dedupText)
             val translated = resolveTranslation(dedupText, dto, detectedLang)
@@ -774,7 +957,7 @@ class BackgroundBatchProcessor(
             )
             val severity = GeminiOverlapDecoder.parseOverlapSeverity(
                 dto.overlapSeverity,
-                matchedCluster?.overlapSeverity ?: OverlapSeverity.LOW
+                matchedCluster?.overlapSeverity ?: if (batchVoiceCount >= 2) OverlapSeverity.LOW else OverlapSeverity.NONE
             )
             val wavPath = matchedCluster?.let { stemFiles[it.localClusterId]?.absolutePath }
                 ?: ensureMixWavPath()
@@ -794,10 +977,16 @@ class BackgroundBatchProcessor(
                 )
             }
 
+            val simVoices = if (severity != OverlapSeverity.NONE) {
+                maxOf(2, batchVoiceCount)
+            } else {
+                1
+            }
+
             val utterance = DecodedUtterance(
                 id = UUID.randomUUID().toString(),
                 speakerId = speakerId,
-                role = StreamRole.BACKGROUND,
+                role = if (isForegroundRole) StreamRole.FOREGROUND else StreamRole.BACKGROUND,
                 timestampMs = batchTimestamp,
                 durationMs = (dto.endOffsetMs - dto.startOffsetMs).coerceAtLeast(500L),
                 text = dedupText,
@@ -811,7 +1000,8 @@ class BackgroundBatchProcessor(
                 decoderSource = DecoderSource.GEMINI_CLOUD_AI,
                 detectedLanguage = detectedLang,
                 translatedText = translated,
-                inverseWaveCleanedDb = cleanedDb
+                inverseWaveCleanedDb = cleanedDb,
+                simultaneousVoices = simVoices
             )
 
             val signalLevel = when {
@@ -823,7 +1013,7 @@ class BackgroundBatchProcessor(
             speakerRegistry.recordUtterance(
                 speakerId = speakerId,
                 displayLabel = dto.speakerDescriptor.takeIf { it.isNotBlank() },
-                topicHint = dto.speakerDescriptor.takeIf { it.isNotBlank() },
+                topicHint = dto.speakerDescriptor.takeIf { it.isNotBlank() } ?: "Gemini Cloud Overlap Decode",
                 signalLevelLabel = signalLevel,
                 pitchHz = matchedCluster?.meanPitchHz ?: estimateDescriptorPitchHz(dto.speakerDescriptor),
                 voiceprint = matchedCluster?.voiceprint,
@@ -833,20 +1023,23 @@ class BackgroundBatchProcessor(
             val updatedThread = speakerRegistry.getThreads().firstOrNull { it.speakerId == speakerId }
             onBackgroundUtteranceAdded(
                 updatedThread?.displayLabel ?: dto.speakerDescriptor.ifBlank { speakerId },
-                updatedThread?.topicHint ?: "Gemini Cloud Isolated",
+                updatedThread?.topicHint ?: "Gemini Cloud Overlap Decode",
                 updatedThread?.colorIndex ?: 0,
                 utterance
             )
+            if (isForegroundRole) {
+                onCloudForegroundDecoded(utterance)
+            }
         }
     }
 
     private fun matchClustersToGeminiUtterances(
-        bgDtos: List<com.echelon.isolation.ai.GeminiUtteranceDto>,
+        dtos: List<com.echelon.isolation.ai.GeminiUtteranceDto>,
         clusters: List<SeparatedSpeakerCluster>,
         snapshots: List<SpeakerProfileSnapshot>
     ): Map<String, SeparatedSpeakerCluster> {
-        if (bgDtos.isEmpty() || clusters.isEmpty()) return emptyMap()
-        val groupedBySpeaker = bgDtos.groupBy { it.speakerId }
+        if (dtos.isEmpty() || clusters.isEmpty()) return emptyMap()
+        val groupedBySpeaker = dtos.groupBy { it.speakerId }
         val result = mutableMapOf<String, SeparatedSpeakerCluster>()
         val claimedClusterIds = mutableSetOf<String>()
         val remainingSpeakerIds = groupedBySpeaker.keys.toMutableList()
@@ -883,7 +1076,7 @@ class BackgroundBatchProcessor(
                     }
 
                     val pitchAffinity = if (expectedPitch > 0f && cluster.meanPitchHz > 0f) {
-                        com.echelon.isolation.dsp.PitchAndVoiceprintExtractor.semitonePitchCompatibility(
+                        PitchAndVoiceprintExtractor.semitonePitchCompatibility(
                             expectedPitch,
                             cluster.meanPitchHz
                         ) * 1.6f
@@ -912,7 +1105,7 @@ class BackgroundBatchProcessor(
     }
 
     private fun estimateDescriptorPitchHz(descriptor: String): Float {
-        val lower = descriptor.lowercase(java.util.Locale.US)
+        val lower = descriptor.lowercase(Locale.US)
         return when {
             lower.contains("alto") || lower.contains("soprano") || lower.contains("female") -> 230f
             lower.contains("tenor") -> 172f
@@ -921,24 +1114,79 @@ class BackgroundBatchProcessor(
         }
     }
 
-    private fun isDuplicateOfRecentForeground(bgText: String, recentFg: String): Boolean {
-        if (bgText.isBlank() || recentFg.isBlank()) return false
-        val normalizeRegex = Regex("[^a-z0-9\\s]")
-        val bgNorm = bgText.lowercase(java.util.Locale.US)
-            .replace(normalizeRegex, " ")
-            .trim()
-            .replace(Regex("\\s+"), " ")
-        val fgNorm = recentFg.lowercase(java.util.Locale.US)
-            .replace(normalizeRegex, " ")
-            .trim()
-            .replace(Regex("\\s+"), " ")
-        if (bgNorm.isEmpty() || fgNorm.isEmpty()) return false
+    private fun vocalRegisterLabel(pitchHz: Float): String = when {
+        pitchHz >= 210f -> "Alto Voice"
+        pitchHz >= 155f -> "Tenor Voice"
+        pitchHz >= 80f -> "Baritone Voice"
+        else -> "Voice"
+    }
+
+    private fun getLiveCapturesSince(sinceMs: Long): List<RecentLiveCapture> {
+        synchronized(liveCapturesLock) {
+            return recentLiveCaptures.filter { it.timestampMs >= sinceMs }
+        }
+    }
+
+    /**
+     * Compares a batch transcript against each individual recent live utterance (within 10s),
+     * avoiding multi-sentence bag-of-words false drops on legitimate overlapping replies.
+     */
+    private fun isDuplicateOfRecentLiveCapture(candidateText: String, nowMs: Long): Boolean {
+        val bgNorm = normalizeText(candidateText)
+        if (bgNorm.isEmpty()) return false
         val bgTokens = bgNorm.split(' ').filter { it.isNotBlank() }
-        val fgTokens = fgNorm.split(' ').filter { it.isNotBlank() }.toSet()
-        if (bgTokens.size >= 3 && fgNorm.contains(bgNorm)) return true
-        if (bgTokens.size < 2 || fgTokens.size < 2) return false
-        val overlapCount = bgTokens.count { it in fgTokens }
-        return (overlapCount.toFloat() / bgTokens.size.toFloat()) >= 0.65f
+        if (bgTokens.isEmpty()) return false
+        val bgBigrams = buildBigrams(bgTokens)
+
+        val recent = synchronized(liveCapturesLock) {
+            recentLiveCaptures.filter { nowMs - it.timestampMs <= LIVE_DEDUP_WINDOW_MS }
+        }
+        for (cap in recent) {
+            val liveNorm = normalizeText(cap.text)
+            if (liveNorm.isEmpty()) continue
+            val liveTokens = liveNorm.split(' ').filter { it.isNotBlank() }
+            if (liveTokens.isEmpty()) continue
+
+            // Exact match for short 1-2 word utterances
+            if (bgTokens.size <= 2) {
+                if (bgTokens == liveTokens) return true
+                continue
+            }
+
+            // Contiguous normalized substring check for >= 3 words
+            if (liveNorm.contains(bgNorm) || bgNorm.contains(liveNorm)) {
+                return true
+            }
+
+            // Ordered bigram overlap against this single utterance
+            if (bgBigrams.isNotEmpty()) {
+                val liveBigrams = buildBigrams(liveTokens).toSet()
+                val sharedBigrams = bgBigrams.count { it in liveBigrams }
+                if (sharedBigrams.toFloat() / bgBigrams.size.toFloat() >= 0.72f) {
+                    return true
+                }
+            }
+
+            // High single-utterance token overlap (>= 72%)
+            val liveTokenSet = liveTokens.toSet()
+            val sharedTokens = bgTokens.count { it in liveTokenSet }
+            if (sharedTokens.toFloat() / bgTokens.size.toFloat() >= 0.72f) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun normalizeText(raw: String): String {
+        return raw.lowercase(Locale.US)
+            .replace(Regex("[^a-z0-9'\\s]"), " ")
+            .trim()
+            .replace(Regex("\\s+"), " ")
+    }
+
+    private fun buildBigrams(tokens: List<String>): List<String> {
+        if (tokens.size < 2) return emptyList()
+        return (0 until tokens.size - 1).map { i -> "${tokens[i]} ${tokens[i + 1]}" }
     }
 
     fun getPinnedSpeakerId(): String? = speakerRegistry.getPinnedSpeakerId()
@@ -990,6 +1238,9 @@ class BackgroundBatchProcessor(
     fun clearAll() {
         speakerRegistry.clear()
         songEngine.clearActiveSong()
+        synchronized(liveCapturesLock) {
+            recentLiveCaptures.clear()
+        }
         _threads.value = emptyList()
         _inverseState.value = InverseCancellationState()
         _ambientSummary.value = "Cleared conversation transcriptions"
@@ -1003,8 +1254,13 @@ class BackgroundBatchProcessor(
 
     private fun pruneOldStems() {
         val files = stemsDir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
-        if (files.size > 40) {
-            files.drop(40).forEach { it.delete() }
+        if (files.size > 48) {
+            files.drop(48).forEach { it.delete() }
         }
+    }
+
+    companion object {
+        private const val LIVE_CAPTURE_RETENTION_MS = 15_000L
+        private const val LIVE_DEDUP_WINDOW_MS = 10_000L
     }
 }

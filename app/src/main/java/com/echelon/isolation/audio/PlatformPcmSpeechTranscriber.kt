@@ -36,15 +36,20 @@ data class PlatformStemTranscript(
 )
 
 /**
- * Feeds DSP-isolated 16 kHz mono PCM directly into Android's SpeechRecognizer via
+ * Feeds conditioned 16 kHz mono PCM directly into Android's SpeechRecognizer via
  * ParcelFileDescriptor + RecognizerIntent.EXTRA_AUDIO_SOURCE (API 33+, native on Pixel 11 Pro),
  * avoiding hardware microphone conflicts with SingleMicCaptureEngine's AudioRecord
- * and enabling offline/system speech-to-text on separated background speaker stems.
+ * and eliminating dropped hops during session recycles or stem recovery.
  */
 class PlatformPcmSpeechTranscriber(
     private val context: Context,
     private val sampleRate: Int = 16000
 ) {
+    private data class StemAttemptOutcome(
+        val transcript: PlatformStemTranscript?,
+        val hitUnavailableError: Boolean
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val batchMutex = Mutex()
     private val recognizerMutex = Mutex()
@@ -61,12 +66,25 @@ class PlatformPcmSpeechTranscriber(
     private var activeScope: CoroutineScope? = null
     private var activeOnPartial: ((String) -> Unit)? = null
     private var activeOnFinal: ((String, List<DecodedSpan>, Float?) -> Unit)? = null
+    private var activeOnSpeechTurnStarted: (() -> Unit)? = null
 
     @Volatile
     private var streamingActive = false
 
     @Volatile
     private var pausedForBatchStem = false
+
+    @Volatile
+    private var streamReadyForAudio = false
+
+    @Volatile
+    private var latestStreamPartialText = ""
+
+    @Volatile
+    private var turnStartedForCurrentUtterance = false
+
+    @Volatile
+    private var pendingFlushSignal: CompletableDeferred<Unit>? = null
 
     @Volatile
     private var preferOnDevice = true
@@ -81,45 +99,57 @@ class PlatformPcmSpeechTranscriber(
     fun startForegroundPcmPipeStream(
         scope: CoroutineScope,
         onPartial: (text: String) -> Unit,
-        onFinal: (text: String, spans: List<DecodedSpan>, confidence: Float?) -> Unit
+        onFinal: (text: String, spans: List<DecodedSpan>, confidence: Float?) -> Unit,
+        onSpeechTurnStarted: (() -> Unit)? = null
     ) {
         stopForegroundStream()
         activeScope = scope
         activeOnPartial = onPartial
         activeOnFinal = onFinal
+        activeOnSpeechTurnStarted = onSpeechTurnStarted
         pausedForBatchStem = false
+        streamReadyForAudio = false
+        latestStreamPartialText = ""
+        turnStartedForCurrentUtterance = false
         synchronized(pauseBufferLock) {
             pausedForegroundPcmQueue.clear()
         }
         streamingActive = true
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            launchPfdStreamingSession(scope, onPartial, onFinal)
+            launchPfdStreamingSession(scope, onPartial, onFinal, onSpeechTurnStarted)
         } else {
-            launchLegacyMicSession(scope, onPartial, onFinal)
+            launchLegacyMicSession(scope, onPartial, onFinal, onSpeechTurnStarted)
         }
     }
 
     fun offerForegroundPcm(pcmHop: ShortArray) {
         if (!streamingActive) return
         val bytes = pcmToLittleEndianBytes(pcmHop)
-        if (pausedForBatchStem) {
-            synchronized(pauseBufferLock) {
-                while (pausedForegroundPcmQueue.size >= MAX_PAUSED_FOREGROUND_HOPS) {
-                    pausedForegroundPcmQueue.removeFirst()
-                }
-                pausedForegroundPcmQueue.addLast(bytes)
-            }
+        val ch = streamChannel
+        if (pausedForBatchStem || !streamReadyForAudio || ch == null) {
+            enqueuePausedHop(bytes)
             return
         }
-        val ch = streamChannel ?: return
-        ch.trySend(bytes)
+        if (ch.trySend(bytes).isFailure) {
+            enqueuePausedHop(bytes)
+        }
+    }
+
+    private fun enqueuePausedHop(bytes: ByteArray) {
+        synchronized(pauseBufferLock) {
+            while (pausedForegroundPcmQueue.size >= MAX_PAUSED_FOREGROUND_HOPS) {
+                pausedForegroundPcmQueue.removeFirst()
+            }
+            pausedForegroundPcmQueue.addLast(bytes)
+        }
     }
 
     private fun launchPfdStreamingSession(
         scope: CoroutineScope,
         onPartial: (text: String) -> Unit,
-        onFinal: (text: String, spans: List<DecodedSpan>, confidence: Float?) -> Unit
+        onFinal: (text: String, spans: List<DecodedSpan>, confidence: Float?) -> Unit,
+        onSpeechTurnStarted: (() -> Unit)?
     ) {
         if (!streamingActive || pausedForBatchStem || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
 
@@ -129,31 +159,61 @@ class PlatformPcmSpeechTranscriber(
         streamReadPfd = readPfd
         streamWritePfd = writePfd
 
-        val channel = Channel<ByteArray>(capacity = 280)
-        synchronized(pauseBufferLock) {
-            while (pausedForegroundPcmQueue.isNotEmpty()) {
-                channel.trySend(pausedForegroundPcmQueue.removeFirst())
-            }
-        }
+        val channel = Channel<ByteArray>(capacity = 512)
         streamChannel = channel
+        streamReadyForAudio = false
+        val readySignal = CompletableDeferred<Unit>()
 
         streamWriterJob?.cancel()
         streamWriterJob = scope.launch(Dispatchers.IO) {
             val out = ParcelFileDescriptor.AutoCloseOutputStream(writePfd)
             try {
+                // Hold buffered PCM until RecognitionService signals readiness so opening words are not dropped
+                withTimeoutOrNull(260L) { readySignal.await() }
+                if (!streamingActive || pausedForBatchStem) return@launch
+                streamReadyForAudio = true
+
+                // Drain hops buffered during session recycle or stem recovery with gentle pacing
+                var drainedCount = 0
+                while (streamingActive && !pausedForBatchStem) {
+                    val queued = synchronized(pauseBufferLock) {
+                        if (pausedForegroundPcmQueue.isNotEmpty()) pausedForegroundPcmQueue.removeFirst() else null
+                    } ?: break
+                    out.write(queued)
+                    drainedCount++
+                    if (drainedCount % 4 == 0) {
+                        out.flush()
+                        delay(4L)
+                    }
+                }
+                if (drainedCount > 0) {
+                    out.flush()
+                }
+
                 for (chunk in channel) {
+                    // Preserve chronological order if a race inserted anything during readiness handoff
+                    while (true) {
+                        val extra = synchronized(pauseBufferLock) {
+                            if (pausedForegroundPcmQueue.isNotEmpty()) pausedForegroundPcmQueue.removeFirst() else null
+                        } ?: break
+                        out.write(extra)
+                    }
                     out.write(chunk)
                     out.flush()
                 }
             } catch (_: Throwable) {
                 // Pipe closed on session recycle or stop
             } finally {
+                if (streamChannel === channel) {
+                    streamReadyForAudio = false
+                }
                 runCatching { out.close() }
             }
         }
 
         mainHandler.post {
             if (!streamingActive || pausedForBatchStem) {
+                if (!readySignal.isCompleted) readySignal.complete(Unit)
                 runCatching { readPfd.close() }
                 return@post
             }
@@ -167,18 +227,19 @@ class PlatformPcmSpeechTranscriber(
                 useOnDeviceNow -> runCatching {
                     SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
                 }.getOrNull()?.also {
-                    activeLabel = "Pixel On-Device ASR (Isolated Pipe)"
+                    activeLabel = "Pixel On-Device ASR (Clean Pipe)"
                 }
                 runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false) -> runCatching {
                     SpeechRecognizer.createSpeechRecognizer(context)
                 }.getOrNull()?.also {
-                    activeLabel = "Google Speech ASR (Isolated Pipe)"
+                    activeLabel = "Google Speech ASR (Clean Pipe)"
                 }
                 else -> null
             }
 
             if (recognizer == null) {
                 activeLabel = "Speech Service Unavailable"
+                if (!readySignal.isCompleted) readySignal.complete(Unit)
                 runCatching { readPfd.close() }
                 return@post
             }
@@ -199,8 +260,17 @@ class PlatformPcmSpeechTranscriber(
             }
 
             recognizer.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) = Unit
-                override fun onBeginningOfSpeech() = Unit
+                override fun onReadyForSpeech(params: Bundle?) {
+                    if (!readySignal.isCompleted) readySignal.complete(Unit)
+                }
+
+                override fun onBeginningOfSpeech() {
+                    if (!turnStartedForCurrentUtterance) {
+                        turnStartedForCurrentUtterance = true
+                        onSpeechTurnStarted?.invoke()
+                    }
+                }
+
                 override fun onRmsChanged(rmsdB: Float) = Unit
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
                 override fun onEndOfSpeech() = Unit
@@ -208,6 +278,11 @@ class PlatformPcmSpeechTranscriber(
                 override fun onPartialResults(partialResults: Bundle?) {
                     val text = extractText(partialResults)
                     if (text.isNotEmpty()) {
+                        if (!turnStartedForCurrentUtterance) {
+                            turnStartedForCurrentUtterance = true
+                            onSpeechTurnStarted?.invoke()
+                        }
+                        latestStreamPartialText = text
                         onPartial(text)
                     }
                 }
@@ -215,36 +290,60 @@ class PlatformPcmSpeechTranscriber(
                 override fun onSegmentResults(segmentResults: Bundle) {
                     val parsed = extractDetailedResult(segmentResults)
                     if (parsed != null) {
+                        latestStreamPartialText = ""
+                        turnStartedForCurrentUtterance = false
                         onFinal(parsed.first, parsed.second, parsed.third)
+                        pendingFlushSignal?.let { if (!it.isCompleted) it.complete(Unit) }
                     }
                 }
 
                 override fun onResults(results: Bundle?) {
                     val parsed = extractDetailedResult(results)
                     if (parsed != null) {
+                        latestStreamPartialText = ""
+                        turnStartedForCurrentUtterance = false
                         onFinal(parsed.first, parsed.second, parsed.third)
+                    } else if (latestStreamPartialText.isNotBlank()) {
+                        val pending = latestStreamPartialText
+                        latestStreamPartialText = ""
+                        turnStartedForCurrentUtterance = false
+                        onFinal(pending, listOf(DecodedSpan(pending, 0.72f, isAiDecoded = false)), 0.72f)
+                    } else {
+                        turnStartedForCurrentUtterance = false
                     }
-                    recyclePfdSession(scope, 150L, onPartial, onFinal)
+                    pendingFlushSignal?.let { if (!it.isCompleted) it.complete(Unit) }
+                    recyclePfdSession(scope, 45L, onPartial, onFinal, onSpeechTurnStarted)
                 }
 
                 override fun onEndOfSegmentedSession() {
-                    recyclePfdSession(scope, 150L, onPartial, onFinal)
+                    if (latestStreamPartialText.isNotBlank()) {
+                        val pending = latestStreamPartialText
+                        latestStreamPartialText = ""
+                        turnStartedForCurrentUtterance = false
+                        onFinal(pending, listOf(DecodedSpan(pending, 0.72f, isAiDecoded = false)), 0.72f)
+                    } else {
+                        turnStartedForCurrentUtterance = false
+                    }
+                    pendingFlushSignal?.let { if (!it.isCompleted) it.complete(Unit) }
+                    recyclePfdSession(scope, 45L, onPartial, onFinal, onSpeechTurnStarted)
                 }
 
                 override fun onError(error: Int) {
+                    if (!readySignal.isCompleted) readySignal.complete(Unit)
+                    pendingFlushSignal?.let { if (!it.isCompleted) it.complete(Unit) }
                     if (pausedForBatchStem || !streamingActive) return
                     if (useOnDeviceNow && isLanguageOrEngineUnavailable(error)) {
                         maybeTriggerOfflineDownload(recognizer)
                         preferOnDevice = false
-                        recyclePfdSession(scope, 200L, onPartial, onFinal)
+                        recyclePfdSession(scope, 80L, onPartial, onFinal, onSpeechTurnStarted)
                         return
                     }
                     val delayMs = when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH,
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 220L
-                        else -> 650L
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> 80L
+                        else -> 350L
                     }
-                    recyclePfdSession(scope, delayMs, onPartial, onFinal)
+                    recyclePfdSession(scope, delayMs, onPartial, onFinal, onSpeechTurnStarted)
                 }
 
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
@@ -252,8 +351,9 @@ class PlatformPcmSpeechTranscriber(
 
             runCatching { recognizer.startListening(intent) }
                 .onFailure {
+                    if (!readySignal.isCompleted) readySignal.complete(Unit)
                     if (useOnDeviceNow) preferOnDevice = false
-                    recyclePfdSession(scope, 500L, onPartial, onFinal)
+                    recyclePfdSession(scope, 350L, onPartial, onFinal, onSpeechTurnStarted)
                 }
         }
     }
@@ -262,15 +362,17 @@ class PlatformPcmSpeechTranscriber(
         scope: CoroutineScope,
         delayMs: Long,
         onPartial: (text: String) -> Unit,
-        onFinal: (text: String, spans: List<DecodedSpan>, confidence: Float?) -> Unit
+        onFinal: (text: String, spans: List<DecodedSpan>, confidence: Float?) -> Unit,
+        onSpeechTurnStarted: (() -> Unit)?
     ) {
         if (!streamingActive || pausedForBatchStem) return
+        streamReadyForAudio = false
         closeStreamPipes()
         streamRestartJob?.cancel()
         streamRestartJob = scope.launch {
             delay(delayMs)
             if (streamingActive && !pausedForBatchStem) {
-                launchPfdStreamingSession(scope, onPartial, onFinal)
+                launchPfdStreamingSession(scope, onPartial, onFinal, onSpeechTurnStarted)
             }
         }
     }
@@ -278,7 +380,8 @@ class PlatformPcmSpeechTranscriber(
     private fun launchLegacyMicSession(
         scope: CoroutineScope,
         onPartial: (text: String) -> Unit,
-        onFinal: (text: String, spans: List<DecodedSpan>, confidence: Float?) -> Unit
+        onFinal: (text: String, spans: List<DecodedSpan>, confidence: Float?) -> Unit,
+        onSpeechTurnStarted: (() -> Unit)?
     ) {
         mainHandler.post {
             val available = runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
@@ -297,34 +400,54 @@ class PlatformPcmSpeechTranscriber(
 
             recognizer.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) = Unit
-                override fun onBeginningOfSpeech() = Unit
+                override fun onBeginningOfSpeech() {
+                    if (!turnStartedForCurrentUtterance) {
+                        turnStartedForCurrentUtterance = true
+                        onSpeechTurnStarted?.invoke()
+                    }
+                }
                 override fun onRmsChanged(rmsdB: Float) = Unit
                 override fun onBufferReceived(buffer: ByteArray?) = Unit
                 override fun onEndOfSpeech() = Unit
 
                 override fun onPartialResults(partialResults: Bundle?) {
                     val text = extractText(partialResults)
-                    if (text.isNotEmpty()) onPartial(text)
+                    if (text.isNotEmpty()) {
+                        if (!turnStartedForCurrentUtterance) {
+                            turnStartedForCurrentUtterance = true
+                            onSpeechTurnStarted?.invoke()
+                        }
+                        latestStreamPartialText = text
+                        onPartial(text)
+                    }
                 }
 
                 override fun onResults(results: Bundle?) {
                     val parsed = extractDetailedResult(results)
                     if (parsed != null) {
+                        latestStreamPartialText = ""
+                        turnStartedForCurrentUtterance = false
                         onFinal(parsed.first, parsed.second, parsed.third)
                     }
+                    pendingFlushSignal?.let { if (!it.isCompleted) it.complete(Unit) }
                     streamRestartJob?.cancel()
                     streamRestartJob = scope.launch {
-                        delay(200L)
-                        if (streamingActive && !pausedForBatchStem) launchLegacyMicSession(scope, onPartial, onFinal)
+                        delay(80L)
+                        if (streamingActive && !pausedForBatchStem) {
+                            launchLegacyMicSession(scope, onPartial, onFinal, onSpeechTurnStarted)
+                        }
                     }
                 }
 
                 override fun onError(error: Int) {
+                    pendingFlushSignal?.let { if (!it.isCompleted) it.complete(Unit) }
                     if (pausedForBatchStem || !streamingActive) return
                     streamRestartJob?.cancel()
                     streamRestartJob = scope.launch {
-                        delay(600L)
-                        if (streamingActive && !pausedForBatchStem) launchLegacyMicSession(scope, onPartial, onFinal)
+                        delay(350L)
+                        if (streamingActive && !pausedForBatchStem) {
+                            launchLegacyMicSession(scope, onPartial, onFinal, onSpeechTurnStarted)
+                        }
                     }
                 }
 
@@ -336,9 +459,9 @@ class PlatformPcmSpeechTranscriber(
     }
 
     /**
-     * Transcribes an isolated background speaker's 16 kHz mono PCM stem using Android 13+
-     * EXTRA_AUDIO_SOURCE pipe without touching the hardware microphone, cleanly pausing
-     * any active foreground SpeechRecognizer session to prevent ERROR_RECOGNIZER_BUSY.
+     * Transcribes a separated overlapping speaker's 16 kHz mono PCM stem using Android 13+
+     * EXTRA_AUDIO_SOURCE pipe without touching the hardware microphone. Flushes any in-flight
+     * partial utterance and buffers all live hops during the brief recovery window so zero words are lost.
      */
     suspend fun transcribeStemPcm(pcmSamples: ShortArray): PlatformStemTranscript? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
@@ -349,8 +472,32 @@ class PlatformPcmSpeechTranscriber(
                 val wasStreaming = streamingActive
                 if (wasStreaming) {
                     pausedForBatchStem = true
+                    streamReadyForAudio = false
                     streamRestartJob?.cancel()
                     streamRestartJob = null
+
+                    val pendingPartial = latestStreamPartialText
+                    if (pendingPartial.isNotBlank()) {
+                        val flushSignal = CompletableDeferred<Unit>()
+                        pendingFlushSignal = flushSignal
+                        withContext(Dispatchers.Main) {
+                            runCatching { streamRecognizer?.stopListening() }
+                        }
+                        withTimeoutOrNull(250L) { flushSignal.await() }
+                        pendingFlushSignal = null
+
+                        val stillPending = latestStreamPartialText
+                        if (stillPending.isNotBlank()) {
+                            latestStreamPartialText = ""
+                            turnStartedForCurrentUtterance = false
+                            activeOnFinal?.invoke(
+                                stillPending,
+                                listOf(DecodedSpan(stillPending, 0.72f, isAiDecoded = false)),
+                                0.72f
+                            )
+                        }
+                    }
+
                     closeStreamPipes()
                     withContext(Dispatchers.Main) {
                         destroyStreamRecognizerOnMain()
@@ -360,13 +507,14 @@ class PlatformPcmSpeechTranscriber(
                     val firstTryOffline = preferOnDevice &&
                         runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
                     val primary = runSingleStemAttempt(pcmSamples, useOnDevice = firstTryOffline)
-                    if (primary != null && primary.text.isNotBlank()) {
-                        return@withLock primary
+                    if (primary.transcript != null && primary.transcript.text.isNotBlank()) {
+                        return@withLock primary.transcript
                     }
                     val recognitionAvailable =
                         runCatching { SpeechRecognizer.isRecognitionAvailable(context) }.getOrDefault(false)
-                    if (firstTryOffline && recognitionAvailable) {
-                        return@withLock runSingleStemAttempt(pcmSamples, useOnDevice = false)
+                    // Retry with non-offline recognizer ONLY when on-device hit an unavailable/language error
+                    if (firstTryOffline && primary.hitUnavailableError && recognitionAvailable) {
+                        return@withLock runSingleStemAttempt(pcmSamples, useOnDevice = false).transcript
                     }
                     null
                 } finally {
@@ -375,11 +523,12 @@ class PlatformPcmSpeechTranscriber(
                         val sc = activeScope
                         val op = activeOnPartial
                         val of = activeOnFinal
+                        val os = activeOnSpeechTurnStarted
                         if (sc != null && op != null && of != null) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                launchPfdStreamingSession(sc, op, of)
+                                launchPfdStreamingSession(sc, op, of, os)
                             } else {
-                                launchLegacyMicSession(sc, op, of)
+                                launchLegacyMicSession(sc, op, of, os)
                             }
                         }
                     } else {
@@ -393,9 +542,12 @@ class PlatformPcmSpeechTranscriber(
     private suspend fun runSingleStemAttempt(
         pcmSamples: ShortArray,
         useOnDevice: Boolean
-    ): PlatformStemTranscript? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-        val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull() ?: return null
+    ): StemAttemptOutcome {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return StemAttemptOutcome(null, hitUnavailableError = false)
+        }
+        val pipe = runCatching { ParcelFileDescriptor.createPipe() }.getOrNull()
+            ?: return StemAttemptOutcome(null, hitUnavailableError = false)
         val readPfd = pipe[0]
         val writePfd = pipe[1]
 
@@ -403,6 +555,7 @@ class PlatformPcmSpeechTranscriber(
         val readySignal = CompletableDeferred<Unit>()
         var recognizerRef: SpeechRecognizer? = null
         var latestPartialText = ""
+        var hitUnavailableError = false
 
         withContext(Dispatchers.Main) {
             val recognizer = runCatching {
@@ -414,6 +567,7 @@ class PlatformPcmSpeechTranscriber(
             }.getOrNull()
 
             if (recognizer == null) {
+                hitUnavailableError = true
                 runCatching { readPfd.close() }
                 runCatching { writePfd.close() }
                 if (!readySignal.isCompleted) readySignal.complete(Unit)
@@ -516,6 +670,7 @@ class PlatformPcmSpeechTranscriber(
                 override fun onError(error: Int) {
                     if (!readySignal.isCompleted) readySignal.complete(Unit)
                     if (useOnDevice && isLanguageOrEngineUnavailable(error)) {
+                        hitUnavailableError = true
                         maybeTriggerOfflineDownload(recognizer)
                         preferOnDevice = false
                     }
@@ -540,15 +695,16 @@ class PlatformPcmSpeechTranscriber(
 
             runCatching { recognizer.startListening(intent) }
                 .onFailure {
+                    hitUnavailableError = true
                     if (!readySignal.isCompleted) readySignal.complete(Unit)
                     deferred.complete(null)
                 }
         }
 
-        // Wait briefly for RecognitionService readiness before streaming PCM (~6x real-time pacing)
-        withTimeoutOrNull(300L) { readySignal.await() }
+        // Wait briefly for RecognitionService readiness before streaming PCM (~10x real-time pacing)
+        withTimeoutOrNull(260L) { readySignal.await() }
 
-        // Write normalized PCM + 400ms trailing silence into pipe, then close EOF
+        // Write normalized PCM + 300ms trailing silence into pipe, then close EOF
         val writer = withContext(Dispatchers.IO) {
             runCatching {
                 ParcelFileDescriptor.AutoCloseOutputStream(writePfd).use { out ->
@@ -561,11 +717,11 @@ class PlatformPcmSpeechTranscriber(
                         out.flush()
                         offset += len
                         if (offset < audioBytes.size && !deferred.isCompleted) {
-                            delay(16L)
+                            delay(10L)
                         }
                     }
-                    // Append 400ms silence so VAD finalizes trailing words before EOF
-                    val silenceBytes = ByteArray((sampleRate * 2 * 40) / 100)
+                    // Append 300ms silence so VAD finalizes trailing words before EOF
+                    val silenceBytes = ByteArray((sampleRate * 2 * 30) / 100)
                     out.write(silenceBytes)
                     out.flush()
                 }
@@ -573,22 +729,28 @@ class PlatformPcmSpeechTranscriber(
         }
         writer.getOrNull()
 
-        val result = withTimeoutOrNull(4_000L) { deferred.await() }
+        val result = withTimeoutOrNull(2_500L) { deferred.await() }
 
         withContext(Dispatchers.Main) {
             runCatching { recognizerRef?.cancel() }
             runCatching { recognizerRef?.destroy() }
         }
         runCatching { readPfd.close() }
-        return result
+        return StemAttemptOutcome(result, hitUnavailableError = hitUnavailableError)
     }
 
     fun stopForegroundStream() {
         streamingActive = false
         pausedForBatchStem = false
+        streamReadyForAudio = false
+        latestStreamPartialText = ""
+        turnStartedForCurrentUtterance = false
+        pendingFlushSignal?.let { if (!it.isCompleted) it.complete(Unit) }
+        pendingFlushSignal = null
         activeScope = null
         activeOnPartial = null
         activeOnFinal = null
+        activeOnSpeechTurnStarted = null
         synchronized(pauseBufferLock) {
             pausedForegroundPcmQueue.clear()
         }
@@ -602,6 +764,7 @@ class PlatformPcmSpeechTranscriber(
     }
 
     private fun closeStreamPipes() {
+        streamReadyForAudio = false
         streamChannel?.close()
         streamChannel = null
         streamWriterJob?.cancel()
@@ -690,7 +853,8 @@ class PlatformPcmSpeechTranscriber(
     }
 
     companion object {
-        private const val MAX_PAUSED_FOREGROUND_HOPS = 220
+        // 800 hops * 16ms = 12.8 seconds of lossless live PCM buffering across recycles and stem recovery
+        private const val MAX_PAUSED_FOREGROUND_HOPS = 800
 
         fun pcmToLittleEndianBytes(pcm: ShortArray): ByteArray {
             val bytes = ByteArray(pcm.size * 2)

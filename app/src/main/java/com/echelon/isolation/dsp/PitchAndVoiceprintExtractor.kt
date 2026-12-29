@@ -54,8 +54,8 @@ class PitchAndVoiceprintExtractor(
     private val numBins = frameSize / 2 + 1
     private val binHz = sampleRate.toFloat() / frameSize.toFloat()
 
-    // 12 Mel triangular filters spanning 80 Hz .. 7600 Hz
-    private val numMelBands = 12
+    // 16 Mel triangular filters spanning 80 Hz .. 7600 Hz for finer vocal-tract cepstral resolution
+    private val numMelBands = 16
     private val melFilters: Array<FloatArray> = buildMelFilterbank()
 
     fun extractFrameFeatures(
@@ -161,7 +161,7 @@ class PitchAndVoiceprintExtractor(
                 continue
             }
 
-            val score = scorePitchCandidate(magSpectrum, freq)
+            val score = scorePitchCandidate(magSpectrum, freq, applySuperGuards = excludedPitchHz <= 0f)
             if (score > bestScore) {
                 bestScore = score
                 bestFreq = freq
@@ -177,7 +177,7 @@ class PitchAndVoiceprintExtractor(
             val end = (bestFreq + 4f).coerceAtMost(360f)
             while (f <= end) {
                 if (!isExcluded(f)) {
-                    val score = scorePitchCandidate(magSpectrum, f)
+                    val score = scorePitchCandidate(magSpectrum, f, applySuperGuards = excludedPitchHz <= 0f)
                     if (score > refinedScore) {
                         refinedScore = score
                         refinedFreq = f
@@ -193,7 +193,11 @@ class PitchAndVoiceprintExtractor(
         return if (salience < 0.08f) 0f to 0f else bestFreq to salience
     }
 
-    private fun scorePitchCandidate(magSpectrum: FloatArray, freq: Float): Float {
+    private fun scorePitchCandidate(
+        magSpectrum: FloatArray,
+        freq: Float,
+        applySuperGuards: Boolean = true
+    ): Float {
         var harmonicSum = 0f
         var weightSum = 0f
         var h1 = 0f
@@ -201,7 +205,7 @@ class PitchAndVoiceprintExtractor(
         var h3 = 0f
         var h4 = 0f
         var h5 = 0f
-        for (h in 1..5) {
+        for (h in 1..6) {
             val hf = freq * h
             if (hf >= sampleRate * 0.46f) break
             val mag = interpolateMagnitude(magSpectrum, hf)
@@ -219,12 +223,70 @@ class PitchAndVoiceprintExtractor(
         val meanHarmonic = harmonicSum / weightSum.coerceAtLeast(1f)
         // Sub-harmonic guard: penalize f/2 and f/3 aliases whose own fundamental and odd harmonics are missing
         val fundamentalPresence = (h1 / (meanHarmonic + 1e-6f)).coerceIn(0f, 1.2f)
-        val fundamentalFactor = 0.20f + 0.80f * min(1f, fundamentalPresence * 1.45f)
+        val fundamentalFactor = 0.32f + 0.68f * min(1f, fundamentalPresence * 1.50f)
         val oddMag = h1 + 0.65f * h3 + 0.45f * h5
         val evenMag = h2 + 0.65f * h4
         val subOctaveGuard = if (evenMag > 1e-5f && oddMag < 0.35f * evenMag) 0.35f else 1.0f
         val subTwelfthGuard = if (h3 > 1e-5f && (h1 + h2) < 0.32f * h3) 0.35f else 1.0f
-        return meanHarmonic * fundamentalFactor * subOctaveGuard * subTwelfthGuard
+
+        // Super-octave (2*f0) guard: detect coherent half-integer harmonics (f0, 3*f0, 5*f0, 7*f0)
+        // when open vowels (e.g. /a/ F1 ~700 Hz) or phone mic bass rolloff boost 2*f0 above f0.
+        // Skip during secondary search on comb-suppressed residual spectra to avoid false notch valleys.
+        var superOctaveGuard = 1.0f
+        if (applySuperGuards && freq >= 150f) {
+            val nyqLimit = sampleRate * 0.46f
+            val half1 = interpolateMagnitude(magSpectrum, freq * 0.5f)
+            val half3 = if (freq * 1.5f < nyqLimit) interpolateMagnitude(magSpectrum, freq * 1.5f) else 0f
+            val half5 = if (freq * 2.5f < nyqLimit) interpolateMagnitude(magSpectrum, freq * 2.5f) else 0f
+            val half7 = if (freq * 3.5f < nyqLimit) interpolateMagnitude(magSpectrum, freq * 3.5f) else 0f
+
+            var strongHalfCount = 0
+            val thresh = 0.23f * meanHarmonic
+            if (half1 > thresh) strongHalfCount++
+            if (half3 > thresh) strongHalfCount++
+            if (half5 > thresh) strongHalfCount++
+            if (half7 > thresh) strongHalfCount++
+
+            val halfPeakMean = (0.6f * half1 + 1.0f * half3 + 0.9f * half5 + 0.6f * half7) / 3.1f
+            val q1 = if (freq * 1.75f < nyqLimit) interpolateMagnitude(magSpectrum, freq * 1.75f) else 0f
+            val q2 = if (freq * 2.25f < nyqLimit) interpolateMagnitude(magSpectrum, freq * 2.25f) else 0f
+            val q3 = if (freq * 2.75f < nyqLimit) interpolateMagnitude(magSpectrum, freq * 2.75f) else 0f
+            val quarterValley = (q1 + q2 + q3) / 3f
+
+            if (strongHalfCount >= 2 && halfPeakMean > 0.24f * meanHarmonic && halfPeakMean > 1.70f * (quarterValley + 1e-6f)) {
+                superOctaveGuard = 0.30f
+            }
+        }
+
+        // Super-twelfth (3*f0) guard: detect coherent third-integer harmonics (f0, 2*f0, 4*f0, 5*f0, 7*f0)
+        var superTwelfthGuard = 1.0f
+        if (applySuperGuards && freq >= 225f) {
+            val nyqLimit = sampleRate * 0.46f
+            val t1 = interpolateMagnitude(magSpectrum, freq / 3f)
+            val t2 = interpolateMagnitude(magSpectrum, freq * (2f / 3f))
+            val t4 = if (freq * (4f / 3f) < nyqLimit) interpolateMagnitude(magSpectrum, freq * (4f / 3f)) else 0f
+            val t5 = if (freq * (5f / 3f) < nyqLimit) interpolateMagnitude(magSpectrum, freq * (5f / 3f)) else 0f
+            val t7 = if (freq * (7f / 3f) < nyqLimit) interpolateMagnitude(magSpectrum, freq * (7f / 3f)) else 0f
+
+            var strongThirdCount = 0
+            val thresh = 0.22f * meanHarmonic
+            if (t1 > thresh) strongThirdCount++
+            if (t2 > thresh) strongThirdCount++
+            if (t4 > thresh) strongThirdCount++
+            if (t5 > thresh) strongThirdCount++
+            if (t7 > thresh) strongThirdCount++
+
+            val thirdMean = (0.7f * t1 + 1.0f * t2 + 1.0f * t4 + 0.9f * t5 + 0.6f * t7) / 4.2f
+            val v1 = if (freq * 1.5f < nyqLimit) interpolateMagnitude(magSpectrum, freq * 1.5f) else 0f
+            val v2 = if (freq * 1.833f < nyqLimit) interpolateMagnitude(magSpectrum, freq * 1.833f) else 0f
+            val thirdValley = 0.5f * (v1 + v2)
+
+            if (strongThirdCount >= 3 && thirdMean > 0.24f * meanHarmonic && thirdMean > 1.60f * (thirdValley + 1e-6f)) {
+                superTwelfthGuard = 0.30f
+            }
+        }
+
+        return meanHarmonic * fundamentalFactor * subOctaveGuard * subTwelfthGuard * superOctaveGuard * superTwelfthGuard
     }
 
     private fun interpolateMagnitude(mag: FloatArray, freqHz: Float): Float {
@@ -294,20 +356,22 @@ class PitchAndVoiceprintExtractor(
         }
         meanLogMel /= numMelBands.toFloat()
 
-        // Cepstral-mean-normalized log-Mel -> liftered DCT-II cepstral shape (features[0..7])
-        // plus 4 coarse vocal-register sub-bands (features[8..11]) for phoneme resilience
+        // Cepstral-mean-normalized 16-band log-Mel -> raised-sine liftered DCT-II cepstrum (features[0..10])
+        // Down-weights c1/c2 (open-vs-closed vowel identity) and emphasizes c4..c8 (speaker vocal-tract length/spacing)
         val centered = FloatArray(numMelBands) { m -> logMels[m] - meanLogMel }
-        for (c in 1..8) {
+        for (c in 1..11) {
             var sum = 0f
             for (m in 0 until numMelBands) {
                 sum += centered[m] * cos(PI * c * (m + 0.5) / numMelBands.toDouble()).toFloat()
             }
-            features[c - 1] = sum * (0.24f / sqrt(c.toFloat()))
+            val lifter = 0.28f + 0.72f * kotlin.math.sin(PI * (c - 0.5) / 11.0).toFloat()
+            features[c - 1] = sum * 0.14f * lifter
         }
-        for (b in 0 until 4) {
-            val base = b * 3
-            features[8 + b] = ((centered[base] + centered[base + 1] + centered[base + 2]) / 3f) * 0.22f
-        }
+        var lowerHalf = 0f
+        var upperHalf = 0f
+        for (m in 0 until 8) lowerHalf += centered[m]
+        for (m in 8 until 16) upperHalf += centered[m]
+        features[11] = ((upperHalf - lowerHalf) / 8f) * 0.16f
 
         // Rolloff frequency at 85% spectral energy
         var totalPower = 1e-6f
@@ -323,13 +387,13 @@ class PitchAndVoiceprintExtractor(
         }
 
         features[12] = if (pitchHz > 0f) {
-            (ln(pitchHz.coerceIn(75f, 360f) / 75f) / ln(360f / 75f)).coerceIn(0f, 1f) * 1.35f
+            (ln(pitchHz.coerceIn(75f, 360f) / 75f) / ln(360f / 75f)).coerceIn(0f, 1f) * 1.10f
         } else {
-            0.65f
+            0.55f
         }
-        features[13] = (spectralCentroidHz / 4000f).coerceIn(0f, 1f) * 0.75f
-        features[14] = (rolloffHz / 7000f).coerceIn(0f, 1f) * 0.75f
-        features[15] = harmonicRatio.coerceIn(0f, 1f) * 0.65f
+        features[13] = (spectralCentroidHz / 4000f).coerceIn(0f, 1f) * 0.32f
+        features[14] = (rolloffHz / 7000f).coerceIn(0f, 1f) * 0.32f
+        features[15] = harmonicRatio.coerceIn(0f, 1f) * 0.38f
 
         return l2Normalize(features)
     }
@@ -387,6 +451,25 @@ class PitchAndVoiceprintExtractor(
             return if (denom < 1e-6f) 0f else (dot / denom).coerceIn(-1f, 1f)
         }
 
+        /**
+         * Pitch-independent vocal-tract timbre similarity (excludes feature index 12, log-F0)
+         * so a single speaker's rising/falling sentence intonation still preserves speaker identity.
+         */
+        fun cepstralTimbreSimilarity(a: FloatArray, b: FloatArray): Float {
+            if (a.size != b.size || a.isEmpty()) return 0f
+            var dot = 0f
+            var na = 0f
+            var nb = 0f
+            for (i in a.indices) {
+                if (i == 12) continue
+                dot += a[i] * b[i]
+                na += a[i] * a[i]
+                nb += b[i] * b[i]
+            }
+            val denom = sqrt(na * nb)
+            return if (denom < 1e-6f) 0f else (dot / denom).coerceIn(-1f, 1f)
+        }
+
         fun semitoneDistance(pitchA: Float, pitchB: Float): Float {
             if (pitchA <= 0f || pitchB <= 0f) return Float.MAX_VALUE
             return (12.0 * abs(ln(pitchA.toDouble() / pitchB.toDouble()) / ln(2.0))).toFloat()
@@ -396,9 +479,9 @@ class PitchAndVoiceprintExtractor(
             if (pitchA <= 0f || pitchB <= 0f) return 0f
             val semitones = semitoneDistance(pitchA, pitchB)
             return when {
-                semitones <= 3.5f -> 0.12f * (1f - semitones / 3.5f)
-                semitones <= 6.0f -> -0.14f * ((semitones - 3.5f) / 2.5f)
-                else -> -0.14f - 0.38f * ((semitones - 6.0f) / 5.0f).coerceIn(0f, 1f)
+                semitones <= 4.5f -> 0.11f * (1f - semitones / 4.5f)
+                semitones <= 7.0f -> -0.10f * ((semitones - 4.5f) / 2.5f)
+                else -> -0.10f - 0.38f * ((semitones - 7.0f) / 5.0f).coerceIn(0f, 1f)
             }
         }
 
